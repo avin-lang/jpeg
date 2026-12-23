@@ -1,0 +1,111 @@
+module dev.avinlang.jpeg
+
+// The inverse cosine transform in integers, by the factoring of Loeffler, Ligtenberg and Moschytz
+// ("Practical fast 1-D DCT algorithms with 11 multiplications", 1989). Its constants are the paper's
+// sums of cosines, times 2^13.
+private val C0298: int = 2446
+private val C0390: int = 3196
+private val C0541: int = 4433
+private val C0765: int = 6270
+private val C0899: int = 7373
+private val C1175: int = 9633
+private val C1501: int = 12299
+private val C1847: int = 15137
+private val C1961: int = 16069
+private val C2053: int = 16819
+private val C2562: int = 20995
+private val C3072: int = 25172
+
+private clamped(sample: int) -> byte =
+  byte(if sample < 0 then 0 elif sample > 255 then 255 else sample)
+
+// Writes into `plane` from `at`, a row every `stride` bytes, the 8 by 8 samples whose coefficients are
+// all zero but the first, `dc`.
+private flatBlock(dc: int, plane: Array[byte], at: int, stride: int)
+  val sample = clamped(((dc +% 4) >> 3) +% 128)
+  for y in 0..<8
+    val row = at + y * stride
+    for x in 0..<8 do plane(row + x) = sample
+
+// Writes into `plane` from `at`, a row every `stride` bytes, the 8 by 8 samples of the coefficients in
+// `block`, which it leaves changed. The arithmetic wraps: coefficients no encoder writes make samples
+// that mean nothing, never a trap.
+private transformBlock(block: Array[int], plane: Array[byte], at: int, stride: int)
+  // Down the columns, leaving the results times 4.
+  for x in 0..<8
+    val c1 = block(x + 8)
+    val c2 = block(x + 16)
+    val c3 = block(x + 24)
+    val c4 = block(x + 32)
+    val c5 = block(x + 40)
+    val c6 = block(x + 48)
+    val c7 = block(x + 56)
+    if (c1 | c2 | c3 | c4 | c5 | c6 | c7) == 0
+      val flat = block(x) << 2
+      for y in 0..<8 do block(x + y * 8) = flat
+    else
+      val z = (c2 +% c6) *% C0541
+      val e2 = z -% c6 *% C1847
+      val e3 = z +% c2 *% C0765
+      val e0 = (block(x) +% c4) << 13
+      val e1 = (block(x) -% c4) << 13
+      val s0 = e0 +% e3 +% 1024
+      val s3 = e0 -% e3 +% 1024
+      val s1 = e1 +% e2 +% 1024
+      val s2 = e1 -% e2 +% 1024
+      val z5 = (c7 +% c3 +% c5 +% c1) *% C1175
+      val z1 = (c7 +% c1) *% C0899
+      val z2 = (c5 +% c3) *% C2562
+      val z3 = z5 -% (c7 +% c3) *% C1961
+      val z4 = z5 -% (c5 +% c1) *% C0390
+      val o0 = c7 *% C0298 -% z1 +% z3
+      val o1 = c5 *% C2053 -% z2 +% z4
+      val o2 = c3 *% C3072 -% z2 +% z3
+      val o3 = c1 *% C1501 -% z1 +% z4
+      block(x) = (s0 +% o3) >> 11
+      block(x + 56) = (s0 -% o3) >> 11
+      block(x + 8) = (s1 +% o2) >> 11
+      block(x + 48) = (s1 -% o2) >> 11
+      block(x + 16) = (s2 +% o1) >> 11
+      block(x + 40) = (s2 -% o1) >> 11
+      block(x + 24) = (s3 +% o0) >> 11
+      block(x + 32) = (s3 -% o0) >> 11
+  // Along the rows, taking out the 4, the transform's own 8 and the constants' 2^13, and moving the
+  // samples from around 0 to around 128.
+  for y in 0..<8
+    val from = y * 8
+    val c0 = block(from)
+    val c1 = block(from + 1)
+    val c2 = block(from + 2)
+    val c3 = block(from + 3)
+    val c4 = block(from + 4)
+    val c5 = block(from + 5)
+    val c6 = block(from + 6)
+    val c7 = block(from + 7)
+    val z = (c2 +% c6) *% C0541
+    val e2 = z -% c6 *% C1847
+    val e3 = z +% c2 *% C0765
+    val e0 = ((c0 +% c4) << 13) +% ((128 << 18) + (1 << 17))
+    val e1 = ((c0 -% c4) << 13) +% ((128 << 18) + (1 << 17))
+    val s0 = e0 +% e3
+    val s3 = e0 -% e3
+    val s1 = e1 +% e2
+    val s2 = e1 -% e2
+    val z5 = (c7 +% c3 +% c5 +% c1) *% C1175
+    val z1 = (c7 +% c1) *% C0899
+    val z2 = (c5 +% c3) *% C2562
+    val z3 = z5 -% (c7 +% c3) *% C1961
+    val z4 = z5 -% (c5 +% c1) *% C0390
+    val o0 = c7 *% C0298 -% z1 +% z3
+    val o1 = c5 *% C2053 -% z2 +% z4
+    val o2 = c3 *% C3072 -% z2 +% z3
+    val o3 = c1 *% C1501 -% z1 +% z4
+    val to = at + y * stride
+    plane(to) = clamped((s0 +% o3) >> 18)
+    plane(to + 7) = clamped((s0 -% o3) >> 18)
+    plane(to + 1) = clamped((s1 +% o2) >> 18)
+    plane(to + 6) = clamped((s1 -% o2) >> 18)
+    plane(to + 2) = clamped((s2 +% o1) >> 18)
+    plane(to + 5) = clamped((s2 -% o1) >> 18)
+    plane(to + 3) = clamped((s3 +% o0) >> 18)
+    plane(to + 4) = clamped((s3 -% o0) >> 18)

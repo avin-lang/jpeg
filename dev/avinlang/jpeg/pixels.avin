@@ -1,0 +1,144 @@
+module dev.avinlang.jpeg
+
+// One row of a component at the image's full width: `width` samples of `samples` from `at`.
+private class Row(plane: Plane, private val frame: Frame)
+  private val component: Component = plane.component
+  private val source: Array[byte] = plane.samples
+  private val stride: int = plane.stride
+  private val across: int = frame.maxHorizontal * 4 div component.horizontal
+  private val down: int = frame.maxVertical * 4 div component.vertical
+  private val isWhole: bool = across == 4 and down == 4
+  private val widened: Array[byte] = Array.fill(if isWhole then 0 else frame.width + 1, 0)
+
+  val samples: Array[byte] = if isWhole then source else widened
+  var at = 0
+
+  // Goes to the image's row `y`. A component sampled half as often as another, across, down or both,
+  // is smoothed: a sample lies midway between two of the full size, so each of those is three parts
+  // the nearer sample and one the farther. Any other ratio repeats the nearest sample.
+  moveTo(y: int)
+    if isWhole then at = y * stride
+    elif across == 8 and down == 4 then widenRow(y * stride)
+    elif across <= 8 and down == 8
+      val near = y >> 1
+      val far = (if y.isOdd then near + 1 else near - 1).max(0).min(component.height - 1)
+      if across == 8 then widenBetween(near * stride, far * stride)
+      else mix(near * stride, far * stride, if y.isOdd then 2 else 1)
+    else
+      val row = (y * component.vertical div frame.maxVertical) * stride
+      for x in 0..<frame.width do widened(x) = source(row + x * component.horizontal div frame.maxHorizontal)
+
+  private mix(near: int, far: int, rounding: int)
+    for x in 0..<frame.width
+      widened(x) = byte((3 * int(source(near + x)) + int(source(far + x)) + rounding) >> 2)
+
+  private widenRow(row: int)
+    val last = component.width - 1
+    var before = int(source(row))
+    var here = before
+    for x in 0..last
+      val after = if x < last then int(source(row + x + 1)) else here
+      widened(2 * x) = byte((3 * here + before + 1) >> 2)
+      widened(2 * x + 1) = byte((3 * here + after + 2) >> 2)
+      before = here
+      here = after
+
+  private widenBetween(near: int, far: int)
+    val from = source
+    val to = widened
+    val last = component.width - 1
+    var before = 3 * int(from(near)) + int(from(far))
+    var here = before
+    for x in 0..last
+      val after = if x < last then 3 * int(from(near + x + 1)) + int(from(far + x + 1)) else here
+      to(2 * x) = byte((3 * here + before + 8) >> 4)
+      to(2 * x + 1) = byte((3 * here + after + 7) >> 4)
+      before = here
+      here = after
+
+// `product / 255` to the nearest, for a product of two samples.
+private over255(product: int) -> int = ((product + 128) * 257) >> 16
+
+// Where the pixels of a row go: the first at `start`, each next one `step` bytes on, which is negative
+// or a whole row where the image is turned.
+private data Placement(start: int, step: int)
+
+// Writes the rows of a decoded image as RGB.
+private class PixelWriter(
+    private val colorSpace: ColorSpace,
+    private val isInverted: bool,
+    private val format: PixelFormat,
+    private val pixels: Array[byte]
+)
+  private val redAt: int = if format is PixelFormat.Bgra then 2 else 0
+  private val blueAt: int = 2 - redAt
+
+  // Writes `width` pixels from the components' `rows`.
+  write(rows: Array[Row], width: int, to: Placement) = colorSpace match
+    ColorSpace.Gray -> gray(rows(0), width, to)
+    ColorSpace.Rgb -> rgb(rows, width, to)
+    ColorSpace.YCbCr -> luminance(rows(0), rows(1), rows(2), width, to)
+    ColorSpace.Cmyk -> inks(rows, width, to)
+    ColorSpace.Ycck ->
+      luminance(rows(0), rows(1), rows(2), width, to)
+      blacken(rows(3), width, to)
+
+  private gray(row: Row, width: int, to: Placement)
+    var at = to.start
+    for x in 0..<width
+      val sample = row.samples(row.at + x)
+      pixels(at) = sample
+      pixels(at + 1) = sample
+      pixels(at + 2) = sample
+      at += to.step
+
+  private rgb(rows: Array[Row], width: int, to: Placement)
+    var at = to.start
+    for x in 0..<width
+      pixels(at + redAt) = rows(0).samples(rows(0).at + x)
+      pixels(at + 1) = rows(1).samples(rows(1).at + x)
+      pixels(at + blueAt) = rows(2).samples(rows(2).at + x)
+      at += to.step
+
+  // YCbCr as JFIF defines it, with the factors times 2^16.
+  private luminance(first: Row, second: Row, third: Row, width: int, to: Placement)
+    val out = pixels
+    val red = redAt
+    val blue = blueAt
+    val step = to.step
+    val ys = first.samples
+    val cbs = second.samples
+    val crs = third.samples
+    val yAt = first.at
+    val cbAt = second.at
+    val crAt = third.at
+    var at = to.start
+    for x in 0..<width
+      val y = (int(ys(yAt + x)) << 16) + 32768
+      val cb = int(cbs(cbAt + x)) - 128
+      val cr = int(crs(crAt + x)) - 128
+      out(at + red) = clamped((y + 91881 * cr) >> 16)
+      out(at + 1) = clamped((y - 22554 * cb - 46802 * cr) >> 16)
+      out(at + blue) = clamped((y + 116130 * cb) >> 16)
+      at += step
+
+  // Four inks, where 0 is none of an ink, or all of it where the samples are inverted. What is left of
+  // each colour is what its own ink and the black one both let through.
+  private inks(rows: Array[Row], width: int, to: Placement)
+    val flip = if isInverted then 0 else 255
+    var at = to.start
+    for x in 0..<width
+      val black = int(rows(3).samples(rows(3).at + x)) ^ flip
+      pixels(at + redAt) = byte(over255((int(rows(0).samples(rows(0).at + x)) ^ flip) * black))
+      pixels(at + 1) = byte(over255((int(rows(1).samples(rows(1).at + x)) ^ flip) * black))
+      pixels(at + blueAt) = byte(over255((int(rows(2).samples(rows(2).at + x)) ^ flip) * black))
+      at += to.step
+
+  // The rest of YCCK: the three inks are 255 less the RGB already written, and all four are inverted,
+  // since only an Adobe segment says an image is YCCK.
+  private blacken(row: Row, width: int, to: Placement)
+    var at = to.start
+    for x in 0..<width
+      val black = int(row.samples(row.at + x))
+      for i in 0..<3 do pixels(at + i) = byte(over255((255 - int(pixels(at + i))) * black))
+      at += to.step

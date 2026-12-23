@@ -1,0 +1,174 @@
+module dev.avinlang.jpeg
+
+// The bits a code is looked up by in one step; a longer code takes a second, slower one.
+private val LookupBits: int = 10
+
+// The value of a coefficient given by its category and the bits after its code: the upper half of a
+// category's bit patterns are its positive values, the lower half its negative ones.
+private extended(bits: int, category: int) -> int =
+  if bits < (1 << (category - 1)) then bits - (1 << category) + 1 else bits
+
+// A Huffman table ready for decoding.
+//
+// `lookup` answers, for the next `LookupBits` bits, the length and symbol of the code they begin with
+// as `length << 8 | symbol`, or 0 where that code is longer or there is none. `coefficients` answers
+// for the same bits a whole AC coefficient where the code and the bits of its value all fit: the value
+// in the upper 16 bits, the zeros before it in bits 8 to 11, and the bits the two take in the lower 8;
+// or 0.
+//
+// `limit(n)` is one more than the greatest code of `n` bits, moved up to 16 bits, and `offset(n)` is
+// what added to a code of `n` bits gives its symbol's index.
+private class HuffmanTable(
+    val lookup: Array[int],
+    val coefficients: Array[int],
+    val limit: Array[int],
+    val offset: Array[int],
+    val symbols: Array[int]
+)
+
+// The table of the 16 counts of codes by length from `at` in `data` and the symbols after them, or
+// `None` where the counts ask for more codes than their lengths have.
+private huffmanTable(data: Array[byte], at: int, total: int) -> Option[HuffmanTable]
+  val size = 1 << LookupBits
+  val lookup = Array.fill(size, 0)
+  val coefficients = Array.fill(size, 0)
+  val limit = Array.fill(18, 0)
+  val offset = Array.fill(18, 0)
+  val symbols = Array.tabulate(total, i -> int(data(at + 16 + i)))
+  var code = 0
+  var index = 0
+  for length in 1..16
+    val count = int(data(at + length - 1))
+    if code + count > (1 << length) then return None
+    offset(length) = index - code
+    if length <= LookupBits
+      val spread = LookupBits - length
+      for i in 0..<count
+        val entry = (length << 8) | symbols(index + i)
+        val from = (code + i) << spread
+        for j in from..<(from + (1 << spread)) do lookup(j) = entry
+    code += count
+    index += count
+    limit(length) = code << (16 - length)
+    code <<= 1
+  for bits in 0..<size
+    val entry = lookup(bits)
+    val length = entry >> 8
+    val category = entry & 15
+    if entry != 0 and category != 0 and length + category <= LookupBits
+      val rest = (bits >> (LookupBits - length - category)) & ((1 << category) - 1)
+      coefficients(bits) = (extended(rest, category) << 16) | ((entry & 0xf0) << 4) | (length + category)
+  Some(HuffmanTable(lookup, coefficients, limit, offset, symbols))
+
+// Reads the bits of entropy-coded data from `position` in `data`, highest first, taking out the zero
+// byte stuffed after each 0xFF. It stops at a marker or the data's end and gives zero bits from
+// there on, counting them, so a decoder asks `overran` now and then rather than at every bit.
+private class BitReader(private val data: Array[byte], private var position: int)
+  private var bits: long = 0
+  private var count = 0
+  private var padding = 0
+
+  // Whether bits were taken that the data does not have.
+  overran -> bool = count < padding
+
+  // Where the reader stopped: at a marker, at the data's end, or at the next byte it would take.
+  at -> int = position
+
+  // Forgets what bits are left, and goes on from `from`.
+  restart(from: int)
+    position = from
+    bits = 0
+    count = 0
+    padding = 0
+
+  // Brings the bits held to more than 56. Bits above the `count` lowest are left over from before.
+  private fill()
+    val bytes = data
+    val end = bytes.length
+    var p = position
+    var held = bits
+    var n = count
+    while n <= 56
+      if p < end and padding == 0
+        val b = bytes(p)
+        if b != 0xff
+          held = (held << 8) | long(int(b))
+          p += 1
+        elif p + 1 < end and bytes(p + 1) == 0
+          held = (held << 8) | 0xff
+          p += 2
+        else
+          held = held << 8
+          padding += 8
+      else
+        held = held << 8
+        padding += 8
+      n += 8
+    position = p
+    bits = held
+    count = n
+
+  // The next `n` bits, 0 to 16 of them.
+  take(n: int) -> int
+    if count < n then fill()
+    count -= n
+    int.wrap(bits >>> long(count)) & ((1 << n) - 1)
+
+  // The next bit.
+  takeBit() -> bool
+    if count < 1 then fill()
+    count -= 1
+    ((bits >>> long(count)) & 1) != 0
+
+  // The next coefficient value of `category` bits, 1 to 15 of them.
+  takeValue(category: int) -> int = extended(take(category), category)
+
+  // The next symbol of `table`, or -1 where the bits begin no code of it.
+  symbol(table: HuffmanTable) -> int
+    if count < 16 then fill()
+    val entry = table.lookup(int.wrap(bits >>> long(count - LookupBits)) & ((1 << LookupBits) - 1))
+    if entry != 0
+      count -= entry >> 8
+      entry & 0xff
+    else longSymbol(table)
+
+  private longSymbol(table: HuffmanTable) -> int
+    val next = int.wrap(bits >>> long(count - 16)) & 0xffff
+    for length in (LookupBits + 1)..16
+      if next < table.limit(length)
+        count -= length
+        return table.symbols((next >> (16 - length)) + table.offset(length))
+    -1
+
+  // Reads the AC coefficients of one block into `block`, each multiplied by its step in `steps`, which
+  // is in zigzag order; `order` is where each index of that order lies in the block. Answers the index
+  // of the last coefficient read, 0 where there is none, or -1 where the bits are no block.
+  coefficients(table: HuffmanTable, steps: Array[int], order: Array[int], block: Array[int]) -> int
+    val whole = table.coefficients
+    var last = 0
+    var k = 1
+    while k < 64
+      if count < 32 then fill()
+      val entry = whole(int.wrap(bits >>> long(count - LookupBits)) & ((1 << LookupBits) - 1))
+      if entry != 0
+        count -= entry & 0xff
+        k += (entry >> 8) & 15
+        if k > 63 then return -1
+        block(order(k)) = (entry >> 16) * steps(k)
+        last = k
+        k += 1
+      else
+        val code = symbol(table)
+        if code < 0 then return -1
+        val category = code & 15
+        val zeros = code >> 4
+        if category == 0
+          if zeros != 15 then return last
+          k += 16
+        else
+          k += zeros
+          if k > 63 then return -1
+          block(order(k)) = takeValue(category) * steps(k)
+          last = k
+          k += 1
+    if k > 64 then -1 else last

@@ -1,0 +1,118 @@
+module tests
+
+// Every form of image the decoder reads, compared pixel by pixel with what another decoder made of
+// it. `tests/samples/make.sh` makes both.
+import avin.fs
+import dev.avinlang.jpeg
+import dev.avinlang.jpeg.{ColorSpace, DecodeOptions, ErrorKind, Image, Info, JpegError, PixelFormat}
+
+sample(name: string) -> Array[byte] = fs.readBytes(s"tests/samples/$name.jpg").ok.get
+
+// The image `bytes` decode to, or a failed test.
+decoded(bytes: Array[byte], options: DecodeOptions = DecodeOptions()) -> Image =
+  jpeg.decode(bytes, options) match
+    Ok(image) -> image
+    Err(e) -> fail(s"$e")
+
+infoOf(bytes: Array[byte]) -> Info = jpeg.readInfo(bytes) match
+  Ok(info) -> info
+  Err(e) -> fail(s"$e")
+
+// The error decoding `bytes` gives.
+failure(bytes: Array[byte], options: DecodeOptions = DecodeOptions()) -> JpegError =
+  jpeg.decode(bytes, options) match
+    Ok(_) -> fail("expected an error")
+    Err(e) -> e
+
+// A picture in the binary PPM or PGM form: its width, height, samples to a pixel, and samples.
+data Picture(width: int, height: int, channels: int, samples: Array[byte])
+
+readPicture(name: string) -> Picture
+  val bytes = fs.readBytes(s"tests/samples/$name.ppm").ok.get
+  val numbers = Buffer[int]()
+  var at = 2
+  while numbers.length < 3
+    var n = 0
+    at += 1
+    while '0' <= bytes(at) <= '9'
+      n = n * 10 + int(bytes(at)) - int('0')
+      at += 1
+    numbers.addOne(n)
+  Picture(
+    numbers(0),
+    numbers(1),
+    if bytes(1) == '6' then 3 else 1,
+    bytes.slice(at + 1, bytes.length),
+  )
+
+// The greatest difference between a sample of the image `name` and the same one of its picture.
+greatestDifference(name: string) -> int
+  val image = decoded(sample(name))
+  val picture = readPicture(name)
+  assertEq((image.width, image.height), (picture.width, picture.height))
+  var greatest = 0
+  for y in 0..<image.height
+    for x in 0..<image.width
+      for c in 0..<3
+        val at = (y * picture.width + x) * picture.channels + (if picture.channels == 3 then c else 0)
+        val difference = int(image.pixels(y * image.stride + x * 3 + c)) - int(picture.samples(at))
+        greatest = greatest.max(difference.abs)
+  greatest
+
+// Checks that each image is its picture, within `tolerance` in every sample.
+matches(names: Vector[string], tolerance: int = 1)
+  for name in names
+    val difference = greatestDifference(name)
+    assert(difference <= tolerance, s"$name differs by $difference")
+
+@test("every usual sampling of the colour differences decodes")
+samplings() = matches(["s444", "s422", "s420", "s440", "s411", "s410", "s441"])
+
+@test("a colour difference sampled more often than luminance decodes")
+chromaFiner() = matches(["chroma_finer"])
+
+@test("greyscale and RGB images decode")
+colorSpaces()
+  matches(["gray", "rgb"])
+  assertEq(infoOf(sample("gray")).colorSpace, ColorSpace.Gray)
+  assertEq(infoOf(sample("rgb")).colorSpace, ColorSpace.Rgb)
+  assertEq(infoOf(sample("s420")).colorSpace, ColorSpace.YCbCr)
+
+@test("CMYK and YCCK images decode to RGB")
+inks()
+  matches(["cmyk", "ycck444", "ycck420"], 2)
+  assertEq(infoOf(sample("cmyk")).colorSpace, ColorSpace.Cmyk)
+  assertEq(infoOf(sample("ycck420")).colorSpace, ColorSpace.Ycck)
+  assertEq(infoOf(sample("ycck420")).components, 4)
+
+@test("the finest and coarsest quantization and an image's own Huffman tables decode")
+qualities() = matches(["quality100", "quality5", "optimized"])
+
+@test("restart intervals of one block and of a row decode")
+restarts() = matches(["restart_blocks", "restart_rows"])
+
+@test("a sequential image of one scan for each component decodes")
+separateScans() = matches(["separate_scans"])
+
+@test("progressive images decode, in every colour space and with restarts")
+progressive()
+  matches(["progressive420", "progressive444", "progressive_gray", "progressive_restart", "progressive_rgb"])
+  assert(infoOf(sample("progressive420")).progressive)
+  assert(not infoOf(sample("s420")).progressive)
+
+@test("images of one pixel, of whole blocks, one pixel thin, and one past a block decode")
+sizes()
+  for size in ["1x1", "8x8", "16x16", "17x1", "9x33"] do matches([s"size$size", s"progressive$size"])
+  // The other decoder smooths no colour difference of one or two samples across; this one does.
+  matches(["size1x17", "progressive1x17"], 20)
+
+@test("the forms the decoder does not read are refused as unsupported, each by name")
+refusedForms()
+  for (name, message) in [
+    ("arithmetic", "arithmetic coding is not supported"),
+    ("twelve_bits", "samples of 12 bits are not supported"),
+    ("lossless", "lossless JPEG is not supported"),
+  ]
+    val e = failure(sample(name))
+    assertEq(e.kind, ErrorKind.Unsupported)
+    assertEq(e.message, message)

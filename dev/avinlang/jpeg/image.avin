@@ -1,0 +1,100 @@
+module dev.avinlang.jpeg
+
+// What an image's samples mean as they are stored. Decoding turns every one of them into RGB.
+data ColorSpace
+  // One component, black to white.
+  Gray
+  // Luminance and two colour differences, the usual form of a photograph.
+  YCbCr
+  // Red, green and blue as they are.
+  Rgb
+  // Four inks.
+  Cmyk
+  // Four inks, the first three as a luminance and two colour differences.
+  Ycck
+
+// The unit a density counts its dots by.
+data DensityUnit
+  Inch
+  Centimetre
+  // No unit: the two numbers give only the shape of a pixel.
+  Aspect
+
+// How densely an image's pixels are meant to be set, across and down.
+data Density(x: real, y: real, per: DensityUnit)
+
+impl Density
+  // The density in dots per inch, across and down, or `None` where it gives only a pixel's shape.
+  dotsPerInch -> Option[(real, real)] = per match
+    DensityUnit.Inch -> Some((x, y))
+    DensityUnit.Centimetre -> Some((x * 2.54, y * 2.54))
+    DensityUnit.Aspect -> None
+
+// What an image's header says of it, read without decoding a pixel. `width` and `height` are those of
+// the image as it is stored. `orientation` is Exif's number, 1 to 8, for how a viewer turns the stored
+// image to show it upright: 1 not at all, 2 mirrored left to right, 3 turned half round, 4 mirrored
+// top to bottom, 5 mirrored over the diagonal from the top left, 6 turned a quarter clockwise, 7
+// mirrored over the other diagonal, 8 turned a quarter anticlockwise. It is 1 where the image gives
+// none.
+data Info(
+    width: int,
+    height: int,
+    components: int,
+    colorSpace: ColorSpace,
+    progressive: bool,
+    density: Option[Density],
+    orientation: int,
+)
+
+impl Info
+  // Whether showing the image upright exchanges its width and height.
+  isTurned -> bool = orientation >= 5
+
+  // The width of the image shown upright.
+  uprightWidth -> int = if isTurned then height else width
+
+  // The height of the image shown upright.
+  uprightHeight -> int = if isTurned then width else height
+
+// How a pixel is laid out in the bytes of a decoded image.
+data PixelFormat
+  // Three bytes: red, green, blue.
+  Rgb
+  // Four bytes: red, green, blue, and an alpha of 255.
+  Rgba
+  // Four bytes: blue, green, red, and an alpha of 255. It is the layout of cairo's `Argb32` and
+  // `Rgb24` on a little-endian machine.
+  Bgra
+
+impl PixelFormat
+  // The bytes one pixel takes.
+  bytesPerPixel -> int = if self is PixelFormat.Rgb then 3 else 4
+
+// How to decode an image.
+//
+// `format` is the layout of the pixels. Each row's length in bytes is rounded up to a multiple of
+// `rowAlignment`, at least 1. `applyOrientation` turns the pixels upright as the image's orientation
+// says. An image of more than `maxPixels` pixels is refused before anything is allocated for it, and
+// one of more than `maxScans` scans when the first beyond them is met: a few bytes can ask for a
+// great deal of either.
+data DecodeOptions(
+    format: PixelFormat = PixelFormat.Rgb,
+    rowAlignment: int = 1,
+    applyOrientation: bool = false,
+    maxPixels: long = 100000000,
+    maxScans: int = 500,
+)
+
+// A decoded image: `height` rows of `width` pixels from the top, each row beginning `stride` bytes
+// after the one before it. `width` and `height` are those of the pixels, so where the orientation was
+// applied they are the upright ones. `info` is the header's account of the image as it was stored.
+data Image(width: int, height: int, stride: int, format: PixelFormat, pixels: Array[byte], info: Info)
+
+impl Image
+  // The red, green and blue of the pixel `x` from the left and `y` from the top.
+  pixel(x: int, y: int) -> (int, int, int)
+    require 0 <= x < width and 0 <= y < height, s"pixel ($x, $y) is outside an image of $width by $height"
+    val at = y * stride + x * format.bytesPerPixel
+    val first = int(pixels(at))
+    val last = int(pixels(at + 2))
+    if format is PixelFormat.Bgra then (last, int(pixels(at + 1)), first) else (first, int(pixels(at + 1)), last)

@@ -1,0 +1,366 @@
+module dev.avinlang.jpeg
+
+// The markers' second bytes, as ITU T.81 table B.1 numbers them.
+private val DefineHuffman: int = 0xc4
+private val StartOfImage: int = 0xd8
+private val EndOfImage: int = 0xd9
+private val StartOfScan: int = 0xda
+private val DefineQuantization: int = 0xdb
+private val DefineLines: int = 0xdc
+private val DefineRestart: int = 0xdd
+private val App0: int = 0xe0
+private val App1: int = 0xe1
+private val App14: int = 0xee
+
+private isRestart(marker: int) -> bool = 0xd0 <= marker <= 0xd7
+
+// Whether `marker` begins a frame: the block from 0xC0 but for DHT, JPG and DAC, which lie in it.
+private isFrame(marker: int) -> bool =
+  0xc0 <= marker <= 0xcf and marker != DefineHuffman and marker != 0xc8 and marker != 0xcc
+
+private markerName(marker: int) -> string = marker match
+  0xc4 -> "DHT"
+  0xcc -> "DAC"
+  0xd8 -> "SOI"
+  0xd9 -> "EOI"
+  0xda -> "SOS"
+  0xdb -> "DQT"
+  0xdc -> "DNL"
+  0xdd -> "DRI"
+  0xfe -> "COM"
+  _ ->
+    if isFrame(marker) then s"SOF${marker - 0xc0}"
+    elif isRestart(marker) then s"RST${marker - 0xd0}"
+    elif 0xe0 <= marker <= 0xef then s"APP${marker - 0xe0}"
+    else s"FF${marker.toRadix(16).toUpper}"
+
+private ceilingDiv(a: int, b: int) -> int = (a + b - 1) div b
+
+// A component as the frame header declares it. `width` and `height` are its own size in samples,
+// smaller than the image's where it is sampled less often than another; `blocksWide` and `blocksHigh`
+// count the blocks holding them, which are those a scan of this component alone has. `storedWide`
+// and `storedHigh` count the blocks with those that fill the last whole unit of a scan of several.
+private data Component(
+    id: int,
+    horizontal: int,
+    vertical: int,
+    stepsIndex: int,
+    width: int,
+    height: int,
+    blocksWide: int,
+    blocksHigh: int,
+    storedWide: int,
+    storedHigh: int,
+)
+
+// The frame header: the image's size, its components and how often they are sampled. `unitsWide` and
+// `unitsHigh` count the units (MCUs) of a scan of several components.
+private data Frame(
+    width: int,
+    height: int,
+    progressive: bool,
+    maxHorizontal: int,
+    maxVertical: int,
+    unitsWide: int,
+    unitsHigh: int,
+    components: Vector[Component],
+)
+
+// One component of a scan: its index in the frame, and the tables its blocks are coded with.
+private data ScanComponent(index: int, dcTable: int, acTable: int)
+
+// A scan header: its components, the band of coefficients it codes, and the bits of them: from
+// `high`, 0 in a band's first scan, down to `low`.
+private data Scan(components: Vector[ScanComponent], first: int, last: int, high: int, low: int, offset: int)
+
+// Reads the segments of an image: everything in it but the entropy-coded data. What the segments
+// define is kept here, as it stands where reading has come to.
+private class SegmentReader(val data: Array[byte])
+  // Where the next marker is looked for.
+  var position = 0
+
+  var frame: Option[Frame] = None
+  val steps: Array[Option[Array[int]]] = Array.fill(4, None)
+  val dcTables: Array[Option[HuffmanTable]] = Array.fill(4, None)
+  val acTables: Array[Option[HuffmanTable]] = Array.fill(4, None)
+  var restartInterval = 0
+
+  private var isJfif = false
+  private var adobeTransform: Option[int] = None
+  private var jfifDensity: Option[Density] = None
+  private var exif = Exif(1, None)
+
+  private u16(at: int) -> int = (int(data(at)) << 8) | int(data(at + 1))
+
+  // Whether the four-component image's samples count the ink left out, as Adobe's programs write them,
+  // rather than the ink.
+  inksInverted -> bool = adobeTransform.isDefined
+
+  // Checks that the bytes begin as an image does, and goes to the first segment.
+  start() -> Result[unit, JpegError]
+    if data.length < 2
+      if data.length == 1 and data(0) != 0xff
+        return Err(JpegError(ErrorKind.NotJpeg, "this is not a JPEG image", 0))
+      return truncated("the image ends before its SOI marker", data.length)
+    if data(0) != 0xff or int(data(1)) != StartOfImage
+      return Err(JpegError(ErrorKind.NotJpeg, "this is not a JPEG image", 0))
+    position = 2
+    Ok(())
+
+  // The next marker, past any 0xFF bytes filling up to it, leaving `position` after it.
+  private marker() -> Result[int, JpegError]
+    if position < data.length and data(position) != 0xff
+      return corrupt(s"expected a marker, found the byte 0x${int(data(position)).toRadix(16)}", position)
+    while position < data.length and data(position) == 0xff do position += 1
+    if position >= data.length then return truncated("the image ends before its EOI marker", data.length)
+    val m = int(data(position))
+    if m == 0 then return corrupt("expected a marker, found a stuffed zero", position)
+    position += 1
+    Ok(m)
+
+  // Passes over what is left of a scan's data, to the next marker that is not part of it.
+  skipToMarker()
+    while position + 1 < data.length
+      if data(position) == 0xff
+        val m = int(data(position + 1))
+        if m != 0 and m != 0xff and not isRestart(m) then return
+      position += 1
+    position = data.length
+
+  // Reads segments up to the next scan's header and answers it, or `None` at the image's end.
+  nextScan() -> Result[Option[Scan], JpegError]
+    loop
+      val m = marker()?
+      val at = position - 2
+      if m == EndOfImage then return Ok(None)
+      if m == StartOfImage or isRestart(m) or m == 0x01
+        return corrupt(s"the marker ${markerName(m)} is out of place", at)
+      if position + 2 > data.length
+        return truncated(s"the image ends inside a ${markerName(m)} segment", data.length)
+      val length = u16(position)
+      if length < 2 then return corrupt(s"a ${markerName(m)} segment has the impossible length $length", at)
+      val from = position + 2
+      val until = position + length
+      if until > data.length then return truncated(s"the image ends inside a ${markerName(m)} segment", data.length)
+      position = until
+      if m == StartOfScan
+        return Ok(Some(scanHeader(from, until)?))
+      elif m == DefineQuantization then quantization(from, until)?
+      elif m == DefineHuffman then huffman(from, until)?
+      elif m == DefineRestart
+        if until - from != 2 then return corrupt("a DRI segment is not 4 bytes long", at)
+        restartInterval = u16(from)
+      elif m == DefineLines then lines(from, until)?
+      elif m == 0xcc then return unsupported("arithmetic coding is not supported", at)
+      elif isFrame(m) then frameHeader(m, from, until)?
+      elif m == App0 then jfif(from, until)
+      elif m == App1
+        if hasTag(from, until, "Exif\u{0}\u{0}") then exif = readExif(data, from + 6, until)
+      elif m == App14
+        if hasTag(from, until, "Adobe") and until - from >= 12 then adobeTransform = Some(int(data(from + 11)))
+
+  // Whether the segment's data begins with the ASCII characters of `tag`.
+  private hasTag(from: int, until: int, tag: string) -> bool =
+    until - from >= tag.byteLength and (0..<tag.byteLength).forall(i -> data(from + i) == tag.byteAt(i))
+
+  private jfif(from: int, until: int)
+    if hasTag(from, until, "JFIF\u{0}")
+      isJfif = true
+      if until - from >= 12
+        val x = real(u16(from + 8))
+        val y = real(u16(from + 10))
+        val per = int(data(from + 7)) match
+          0 -> Some(DensityUnit.Aspect)
+          1 -> Some(DensityUnit.Inch)
+          2 -> Some(DensityUnit.Centimetre)
+          _ -> None
+        if x > 0.0 and y > 0.0 then jfifDensity = per.map(u -> Density(x, y, u))
+
+  private quantization(from: int, until: int) -> Result[unit, JpegError]
+    var at = from
+    while at < until
+      val index = int(data(at)) & 15
+      val wide = int(data(at)) >> 4
+      if index > 3 or wide > 1 then return corrupt("a DQT segment names a table there is not", at)
+      val size = if wide == 1 then 128 else 64
+      val start = at + 1
+      if start + size > until then return corrupt("a DQT segment ends inside a table", at)
+      val table = Array.tabulate(64, i -> if wide == 1 then u16(start + 2 * i) else int(data(start + i)))
+      if table.contains(0) then return corrupt("a quantization table has a step of 0", at)
+      steps(index) = Some(table)
+      at = start + size
+    Ok(())
+
+  private huffman(from: int, until: int) -> Result[unit, JpegError]
+    var at = from
+    while at < until
+      val index = int(data(at)) & 15
+      val kind = int(data(at)) >> 4
+      if index > 3 or kind > 1 then return corrupt("a DHT segment names a table there is not", at)
+      if at + 17 > until then return corrupt("a DHT segment ends inside a table", at)
+      var total = 0
+      for i in 1..16 do total += int(data(at + i))
+      if total > 256 then return corrupt(s"a Huffman table has $total codes, more than 256", at)
+      if at + 17 + total > until then return corrupt("a DHT segment ends inside a table", at)
+      huffmanTable(data, at + 1, total) match
+        None -> return corrupt("a Huffman table has more codes of a length than there are", at)
+        Some(table) -> if kind == 0 then dcTables(index) = Some(table) else acTables(index) = Some(table)
+      at += 17 + total
+    Ok(())
+
+  // A DNL segment, which gives the image's height after its first scan. The frame header has looked
+  // ahead to it where its own height is 0, so here it can only agree.
+  private lines(from: int, until: int) -> Result[unit, JpegError] =
+    if until - from != 2 then corrupt("a DNL segment is not 4 bytes long", from - 4)
+    elif frame.exists(f -> f.height == u16(from)) then Ok(())
+    else corrupt("a DNL segment gives another height than the frame", from - 4)
+
+  // The height given by the DNL segment after the first scan, looking from `from`, after the frame
+  // header; or 0 where there is none.
+  private linesAhead(from: int) -> int
+    var at = from
+    while at + 4 <= data.length and data(at) == 0xff
+      val m = int(data(at + 1))
+      if m == 0xff then at += 1
+      else
+        at += 2 + u16(at + 2)
+        if m == StartOfScan
+          while at + 6 <= data.length
+            if data(at) == 0xff
+              val next = int(data(at + 1))
+              if next == DefineLines then return u16(at + 4)
+              if next != 0 and next != 0xff and not isRestart(next) then return 0
+            at += 1
+          return 0
+    0
+
+  private frameHeader(marker: int, from: int, until: int) -> Result[unit, JpegError]
+    val at = from - 4
+    if frame.isDefined then return corrupt("the image has a second frame header", at)
+    val size = until - from
+    if size < 6 then return corrupt("the frame header is too short", at)
+    val form = marker - 0xc0
+    if form > 2
+      return unsupported(
+        if form > 8 then "arithmetic coding is not supported"
+        elif form == 3 then "lossless JPEG is not supported"
+        else "hierarchical JPEG is not supported",
+        at,
+      )
+    val precision = int(data(from))
+    if precision != 8
+      return if precision == 12 then unsupported("samples of 12 bits are not supported", at)
+      else corrupt(s"the frame header gives samples of $precision bits", at)
+    val declared = u16(from + 1)
+    val height = if declared == 0 then linesAhead(until) else declared
+    val width = u16(from + 3)
+    if width == 0 or height == 0 then return corrupt(s"the image is $width pixels wide and $height high", at)
+    val count = int(data(from + 5))
+    if count == 0 or size != 6 + 3 * count
+      return corrupt(s"the frame header's length does not fit its $count components", at)
+    if count == 2 or count > 4 then return unsupported(s"an image of $count components is not supported", at)
+    var maxHorizontal = 1
+    var maxVertical = 1
+    for i in 0..<count
+      val factors = int(data(from + 7 + 3 * i))
+      val horizontal = factors >> 4
+      val vertical = factors & 15
+      if not (1 <= horizontal <= 4 and 1 <= vertical <= 4)
+        return corrupt(s"a component is sampled $horizontal by $vertical times", at)
+      if int(data(from + 8 + 3 * i)) > 3
+        return corrupt("a component names a quantization table there is not", at)
+      for j in 0..<i
+        if data(from + 6 + 3 * i) == data(from + 6 + 3 * j) then return corrupt("two components have one number", at)
+      maxHorizontal = maxHorizontal.max(horizontal)
+      maxVertical = maxVertical.max(vertical)
+    val unitsWide = ceilingDiv(width, 8 * maxHorizontal)
+    val unitsHigh = ceilingDiv(height, 8 * maxVertical)
+    val components = Vector.tabulate(
+      count,
+      i ->
+        val own = from + 6 + 3 * i
+        val horizontal = int(data(own + 1)) >> 4
+        val vertical = int(data(own + 1)) & 15
+        val across = ceilingDiv(width * horizontal, maxHorizontal)
+        val down = ceilingDiv(height * vertical, maxVertical)
+        Component(
+          int(data(own)),
+          horizontal,
+          vertical,
+          int(data(own + 2)),
+          across,
+          down,
+          ceilingDiv(across, 8),
+          ceilingDiv(down, 8),
+          unitsWide * horizontal,
+          unitsHigh * vertical,
+        ),
+    )
+    frame = Some(
+      Frame(width, height, form == 2, maxHorizontal, maxVertical, unitsWide, unitsHigh, components)
+    )
+    Ok(())
+
+  private scanHeader(from: int, until: int) -> Result[Scan, JpegError]
+    val at = from - 4
+    val shape = frame match
+      Some(f) -> f
+      None -> return corrupt("a scan comes before the frame header", at)
+    val count = if until > from then int(data(from)) else 0
+    if not (1 <= count <= 4) or until - from != 4 + 2 * count
+      return corrupt(s"a scan header's length does not fit its $count components", at)
+    val chosen = Buffer[ScanComponent]()
+    var blocks = 0
+    for i in 0..<count
+      val id = int(data(from + 1 + 2 * i))
+      val tables = int(data(from + 2 + 2 * i))
+      val index = shape.components.indexWhere(c -> c.id == id)
+      if index < 0 then return corrupt(s"a scan names the component $id, which the frame does not have", at)
+      if i > 0 and index <= chosen(i - 1).index
+        return corrupt("a scan's components are not in the frame's order", at)
+      if (tables >> 4) > 3 or (tables & 15) > 3
+        return corrupt("a scan names a Huffman table there is not", at)
+      chosen.addOne(ScanComponent(index, tables >> 4, tables & 15))
+      blocks += shape.components(index).horizontal * shape.components(index).vertical
+    if count > 1 and blocks > 10 then return corrupt(s"a scan has $blocks blocks to a unit, more than 10", at)
+    // A sequential scan always codes every coefficient whole, whatever its header says of the band.
+    if not shape.progressive then return Ok(Scan(chosen.toVector, 0, 63, 0, 0, at))
+    val first = int(data(until - 3))
+    val last = int(data(until - 2))
+    val high = int(data(until - 1)) >> 4
+    val low = int(data(until - 1)) & 15
+    if last > 63 or first > last or (first == 0 and last != 0) or low > 13 or (high != 0 and high != low + 1)
+      return corrupt(s"a scan codes the impossible band $first to $last, bits $high to $low", at)
+    if first > 0 and count > 1 then return corrupt("a scan of AC coefficients has several components", at)
+    Ok(Scan(chosen.toVector, first, last, high, low, at))
+
+  // What the segments read so far say of the image whose frame is `shape`.
+  info(shape: Frame) -> Info =
+    Info(
+      shape.width,
+      shape.height,
+      shape.components.length,
+      colorSpace(shape),
+      shape.progressive,
+      density(),
+      exif.orientation,
+    )
+
+  // JFIF's density where it has a unit, then Exif's, then the pixel's shape from JFIF.
+  private density() -> Option[Density] =
+    if jfifDensity.exists(d -> d.per is not DensityUnit.Aspect) or exif.density.isEmpty then jfifDensity
+    else exif.density
+
+  // Three components are YCbCr unless an Adobe segment, or without either segment the components'
+  // numbers `R`, `G` and `B`, say they are RGB. Four are inks as they are unless an Adobe segment says
+  // they are transformed.
+  private colorSpace(shape: Frame) -> ColorSpace = shape.components.length match
+    1 -> ColorSpace.Gray
+    3 ->
+      val ids = shape.components.map(c -> c.id)
+      if isJfif then ColorSpace.YCbCr
+      else adobeTransform match
+        Some(0) -> ColorSpace.Rgb
+        Some(_) -> ColorSpace.YCbCr
+        None -> if ids == [0x52, 0x47, 0x42] then ColorSpace.Rgb else ColorSpace.YCbCr
+    _ -> if adobeTransform.getOrElse(0) == 0 then ColorSpace.Cmyk else ColorSpace.Ycck

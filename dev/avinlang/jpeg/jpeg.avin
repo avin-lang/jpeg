@@ -1,0 +1,101 @@
+module dev.avinlang.jpeg
+
+// Reading JPEG images (ITU T.81): `decode` answers an image's pixels, and `readInfo` what its header
+// says without decoding them. Bytes that are no image, or a broken one, are an error, never a trap.
+
+// What the header of the image in `data` says of it: its size, components, density and orientation.
+// It reads no further than the first scan's header, so the bytes up to there are enough.
+readInfo(data: Array[byte]) -> Result[Info, JpegError]
+  val segments = SegmentReader(data)
+  segments.start()?
+  segments.nextScan()? match
+    Some(_) -> Ok(segments.info(segments.frame.get))
+    None -> corrupt("the image has no scan", segments.position)
+
+// Decodes the image in `data`, baseline or progressive, of 8-bit samples, into packed pixels.
+decode(data: Array[byte], options: DecodeOptions = DecodeOptions()) -> Result[Image, JpegError]
+  require options.rowAlignment >= 1, "rowAlignment is at least 1"
+  val segments = SegmentReader(data)
+  segments.start()?
+  var scan = segments.nextScan()?
+  if scan.isEmpty then return corrupt("the image has no scan", segments.position)
+  val frame = segments.frame.get
+  checkSize(frame, options, data.length, segments.position)?
+  val planes = frame.components.map(c -> Plane(c, frame.progressive))
+  var scans = 0
+  while scan is Some(next) do
+    scans += 1
+    if scans > options.maxScans
+      return Err(
+        JpegError(ErrorKind.TooLarge, s"the image has more than the ${options.maxScans} scans allowed", next.offset)
+      )
+    ScanDecoder(segments, frame, planes, next).run()?
+    scan = segments.nextScan()?
+  for plane in planes
+    if not plane.isCoded
+      return corrupt(s"the image ends with no scan of the component ${plane.component.id}", segments.position)
+    plane.finish()
+  Ok(assemble(segments, frame, planes, options))
+
+// Checks the image against what the options allow and what `length` bytes can hold. Every
+// block takes a bit at the least, which bounds what a small file makes the decoder
+// allocate whatever size it claims.
+private checkSize(frame: Frame, options: DecodeOptions, length: int, at: int) -> Result[unit, JpegError]
+  tooLarge(why: string) -> Result[unit, JpegError] =
+    Err(JpegError(ErrorKind.TooLarge, s"the image is ${frame.width} by ${frame.height} pixels, $why", at))
+
+  val pixels = long(frame.width) * long(frame.height)
+  if pixels > options.maxPixels then return tooLarge(s"more than the ${options.maxPixels} pixels allowed")
+  val blocks = frame.components.map(c -> long(c.blocksWide) * long(c.blocksHigh)).sum
+  if blocks > long(length - at) * 8 then return truncated("the image is too short for its size", length)
+  val upright = options.applyOrientation
+  val limit = long(int.MaxValue)
+  // A turned image has rows of either length; the longer total is refused for both.
+  val most = (rowBytes(frame.width, options) * long(frame.height)).max(rowBytes(frame.height, options) * long(frame.width))
+  val stored = frame.components.map(c -> long(c.storedWide) * long(c.storedHigh) * 64).max
+  if (if upright then most else rowBytes(frame.width, options) * long(frame.height)) > limit or stored > limit
+    return tooLarge("more than an array of bytes can hold")
+  Ok(())
+
+// The bytes to a row of `width` pixels, with those that align the next.
+private rowBytes(width: int, options: DecodeOptions) -> long
+  val alignment = long(options.rowAlignment)
+  (long(width) * long(options.format.bytesPerPixel) + alignment - 1) div alignment * alignment
+
+// Turns the decoded components into the image's pixels.
+private assemble(
+    segments: SegmentReader,
+    frame: Frame,
+    planes: Vector[Plane],
+    options: DecodeOptions,
+) -> Image
+  val info = segments.info(frame)
+  val orientation = if options.applyOrientation then info.orientation else 1
+  val format = options.format
+  val size = format.bytesPerPixel
+  val width = if orientation >= 5 then frame.height else frame.width
+  val height = if orientation >= 5 then frame.width else frame.height
+  val stride = int(rowBytes(width, options))
+  // The alpha of every pixel is set here, and the rest written over.
+  val opaque: byte = if size == 4 then 255 else 0
+  val pixels: Array[byte] = Array.fill(stride * height, opaque)
+  val writer = PixelWriter(info.colorSpace, segments.inksInverted, format, pixels)
+  val rows = planes.map(p -> Row(p, frame)).toArray()
+  for y in 0..<frame.height
+    for i in 0..<rows.length do rows(i).moveTo(y)
+    writer.write(rows, frame.width, placement(orientation, y, width, height, size, stride))
+  Image(width, height, stride, format, pixels, info)
+
+// Where the stored row `y` goes in an upright image of `width` by `height` pixels.
+private placement(orientation: int, y: int, width: int, height: int, size: int, stride: int) -> Placement
+  val right = (width - 1) * size
+  val bottom = (height - 1) * stride
+  orientation match
+    2 -> Placement(y * stride + right, -size)
+    3 -> Placement(bottom - y * stride + right, -size)
+    4 -> Placement(bottom - y * stride, size)
+    5 -> Placement(y * size, stride)
+    6 -> Placement(right - y * size, stride)
+    7 -> Placement(bottom + right - y * size, -stride)
+    8 -> Placement(bottom + y * size, -stride)
+    _ -> Placement(y * stride, size)
