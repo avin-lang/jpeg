@@ -1,0 +1,306 @@
+module tests
+
+// Images decoded in part, as `allowPartial` lets them be: what could be decoded is there, the rest is
+// grey, and the image's `fault` says why.
+import dev.avinlang.jpeg
+import dev.avinlang.jpeg.{DecodeOptions, ErrorKind, Image, JpegError, PixelFormat}
+
+val lenient: DecodeOptions = DecodeOptions(allowPartial = true)
+
+// Checks that `fault` is the error `bytes` give without the option. Where that is their length for the
+// size they claim, which only counts without it, the fault is where they end.
+isFaultOf(fault: JpegError, bytes: Array[byte])
+  val e = failure(bytes)
+  if e.message == "the image is too short for its size"
+    assertEq((fault.kind, fault.offset), (ErrorKind.Truncated, bytes.length))
+  else assertEq(fault, e)
+
+// The partial image `bytes` give, checked to have the fault they have.
+partOf(bytes: Array[byte]) -> Image
+  val image = decoded(bytes, lenient)
+  assert(image.isPartial)
+  isFaultOf(image.fault.get, bytes)
+  image
+
+// The brightness of each block along the top of a grey image.
+levels(image: Image) -> Vector[int] = Vector.tabulate(
+  image.width div 8,
+  i ->
+    val (level, _, _) = image.pixel(8 * i, 0)
+    assertEq(image.pixel(8 * i + 7, 7), gray(level))
+    level,
+)
+
+// Bits that begin no code of `flatTables`.
+val noCode: Array[byte] = [0xff, 0, 0xff, 0]
+
+// A grey image, one block high, of the data given with a restart marker between each two, each data
+// being an interval of two blocks.
+restarted(data: Vector[Array[byte]], count: int) -> Array[byte] = imageOf(
+  [
+    flatSteps,
+    flatTables,
+    segment(0xdd, [0, 2]),
+    frameOf(0xc0, count * 16, 8, [0x11]),
+    scanOf(1),
+    joined(data),
+  ]
+)
+
+restartMarker(number: int) -> Array[byte] = [0xff, byte(0xd0 + number)]
+
+// The intervals of a `restarted` image of ten: the blocks of the one numbered `i` are `5 * i + 5` and
+// one more above grey. Each but the first has its restart marker before it.
+val tenIntervals: Vector[Array[byte]] = Vector.tabulate(
+  10,
+  i ->
+    val data = packed(flatBits(5 * i + 5) + flatBits(1))
+    if i == 0 then data else joined([restartMarker((i - 1) & 7), data]),
+)
+
+// The levels of those ten intervals with the ones in `missing` grey.
+tenLevels(missing: Vector[int]) -> Vector[int] = Vector.tabulate(
+  20,
+  i -> if missing.contains(i div 2) then 128 else 128 + 5 * (i div 2) + 5 + i rem 2,
+)
+
+@test("a whole image is the same with a partial one allowed, and says that it is whole")
+wholeAllowed()
+  for name in seeds
+    val image = decoded(sample(name), lenient)
+    assertEq((image.isPartial, image.fault), (false, None))
+    assert(image.pixels == decoded(sample(name)).pixels, name)
+  assertEq(levels(decoded(restarted(tenIntervals, 10), lenient)), tenLevels([]))
+
+@test("a scan with a fault and no restart markers is decoded up to it, and grey from there on")
+greyRest()
+  val start = flatBits(100) + flatBits(-120)
+  scan(data: Array[byte]) -> Array[byte] =
+    imageOf([flatSteps, flatTables, frameOf(0xc0, 40, 8, [0x11]), scanOf(1), data])
+  // The bits filling the last byte are ones, which begin no code.
+  val corrupt = partOf(scan(joined([packed(start), noCode])))
+  assertEq(levels(corrupt), [228, 108, 128, 128, 128])
+  assertEq(corrupt.fault.get.message, "the scan's data is not a block")
+  val ended = partOf(scan(packed(flatBits(1).repeat(4))))
+  assertEq(levels(ended), [129, 130, 131, 132, 128])
+
+@test("a fault loses the rest of its interval, and decoding goes on after the next restart marker")
+resumes()
+  for i in 0..<10
+    val marker = tenIntervals(i).slice(0, if i == 0 then 0 else 2)
+    val bad = partOf(restarted(tenIntervals.updated(i, joined([marker, noCode])), 10))
+    assertEq(levels(bad), tenLevels([i]))
+    val empty = partOf(restarted(tenIntervals.updated(i, marker), 10))
+    assertEq(levels(empty), tenLevels([i]))
+    // One block of the two is there.
+    val half = joined([marker, packed(flatBits(5 * i + 5))])
+    val level = 128 + 5 * i + 5
+    assertEq(
+      levels(partOf(restarted(tenIntervals.updated(i, half), 10))),
+      tenLevels([i]).updated(2 * i, level),
+    )
+  val two = tenIntervals.updated(2, joined([restartMarker(1), noCode])).updated(
+    7,
+    joined([restartMarker(6), noCode]),
+  )
+  assertEq(levels(partOf(restarted(two, 10))), tenLevels([2, 7]))
+
+@test("intervals missing with their markers leave their own blocks grey, up to five of them")
+missingIntervals()
+  for count in 1..5
+    val left = tenIntervals.take(2) ++ tenIntervals.drop(2 + count)
+    val image = partOf(restarted(left, 10))
+    assertEq(levels(image), tenLevels((2..<(2 + count)).toVector))
+    assertEq(
+      image.fault.get.message,
+      "the scan does not have the marker RST1 where it is due",
+    )
+
+@test("restart markers already passed, and bytes that look like other markers, do not end the scan")
+strayMarkers()
+  for stray in Vector[Array[byte]](
+    [0xff, 0xd1],
+    [0xff, 0xd0],
+    [0xff, 0x37],
+    [0xff, 0xc0],
+    [0xff, 0xd8],
+  )
+    val before = joined([stray, tenIntervals(3)])
+    assertEq(levels(partOf(restarted(tenIntervals.updated(3, before), 10))), tenLevels([]))
+
+@test("a restart marker beyond the scan's last interval is not gone on from")
+beyondLast()
+  val data = [tenIntervals(0), joined([restartMarker(4), packed(flatBits(9) + flatBits(9))])]
+  assertEq(levels(partOf(restarted(data, 3))), [133, 134, 128, 128, 128, 128])
+
+@test("a grey sample cut short anywhere is itself up to a block, and grey from there on")
+everyCut()
+  val bytes = sample("gray")
+  val whole = decoded(bytes)
+  val (_, _, start) = segmentsOf(bytes).last
+  var most = 0
+  for n in start..<(bytes.length - 2)
+    val cut = bytes.slice(0, n)
+    jpeg.decode(cut, lenient) match
+      Err(e) ->
+        isFaultOf(e, cut)
+        assertEq(most, 0)
+      Ok(image) ->
+        isFaultOf(image.fault.get, cut)
+        var same = 0
+        var isGrey = false
+        for i in 0..<20
+          val (left, top) = (i rem 5 * 8, i div 5 * 8)
+          val places = (top..<(top + 8).min(27)).flatMap(
+            y -> (left..<(left + 8).min(35)).map(x -> (x, y))
+          ).toVector
+          if not isGrey and places.forall((x, y) -> image.pixel(x, y) == whole.pixel(x, y))
+            same += 1
+          else
+            isGrey = true
+            assert(places.forall((x, y) -> image.pixel(x, y) == gray(128)), s"block $i of $n bytes")
+        assert(same >= most)
+        most = same
+  assertEq(most, 19)
+
+@test("a progressive image cut short is all there, coarser, once its first scan is whole")
+coarser()
+  val bytes = sample("progressive444")
+  val whole = decoded(bytes)
+  // The sum of how far each sample is from the whole image's.
+  distance(image: Image) -> int =
+    (0..<image.pixels.length).map(i -> (int(image.pixels(i)) - int(whole.pixels(i))).abs).sum
+  val distances = scansOf(bytes).drop(1).map(
+    at ->
+      val image = partOf(bytes.slice(0, at))
+      assertEq(image.fault.get.message, "the image ends before its EOI marker")
+      distance(image),
+  )
+  for i in 1..<distances.length do assert(distances(i) <= distances(i - 1), s"$distances")
+  assert(distances(0) < 30 * whole.pixels.length and distances.last < 3 * whole.pixels.length)
+
+@test("an interval lost from any scan of a progressive image changes no more than its own blocks")
+progressiveIntervals()
+  val bytes = sample("progressive_restart")
+  val whole = decoded(bytes)
+  val markers = (scansOf(bytes)(0)..<(bytes.length - 1)).filter(
+    i -> bytes(i) == 0xff and 0xd0 <= bytes(i + 1) <= 0xd7
+  ).toVector
+  assert(markers.length > 20)
+  for at in markers
+    var until = at + 2
+    while bytes(until) != 0xff or bytes(until + 1) == 0 do until += 1
+    val image = partOf(joined([bytes.slice(0, at + 2), bytes.slice(until, bytes.length)]))
+    var changedPixels = 0
+    for y in 0..<whole.height
+      for x in 0..<whole.width
+        if image.pixel(x, y) != whole.pixel(x, y) then changedPixels += 1
+    // Two units of 16 by 16 pixels, and the pixels around them that their colour is smoothed into.
+    assert(changedPixels <= 2 * 18 * 18, s"$changedPixels pixels changed by the interval at $at")
+
+@test("a DC value lost from a progressive image's first scan stays grey through the later ones")
+lostValue()
+  val image = partOf(
+    imageOf(
+      [
+        flatSteps,
+        flatTables,
+        segment(0xdd, [0, 1]),
+        frameOf(0xc2, 24, 8, [0x11]),
+        scanOf(1, 0, 0, 0x01),
+        // The category 5 and a difference of 24.
+        packed("10111000"),
+        restartMarker(0),
+        noCode,
+        restartMarker(1),
+        packed("10111000"),
+        scanOf(1, 0, 0, 0x10),
+        packed("1"),
+        restartMarker(0),
+        packed("1"),
+        restartMarker(1),
+        packed("0"),
+      ]
+    )
+  )
+  assertEq(levels(image), [177, 128, 176])
+
+@test("a component with no scan is grey, or no colour")
+noScan()
+  val colors = frameOf(0xc0, 8, 8, [0x11, 0x11, 0x11])
+  val image = partOf(imageOf([flatSteps, flatTables, colors, scanOf(1), packed(flatBits(50))]))
+  assertEq(image.fault.get.message, "the image ends with no scan of the component 2")
+  assertEq(image.pixel(0, 0), gray(178))
+
+@test("a scan that cannot be decoded is passed over, and the next one decoded")
+badScan()
+  for kind in [0xc0, 0xc2]
+    val last = if kind == 0xc0 then 63 else 0
+    only(id: int, tables: int) -> Array[byte] = segment(0xda, [1, id, tables, 0, last, 0])
+    val value = if kind == 0xc0 then flatBits(50) else flatBits(50).dropRight(1)
+    val red = if kind == 0xc0 then flatBits(100) else flatBits(100).dropRight(1)
+    val image = partOf(
+      imageOf(
+        [
+          flatSteps,
+          flatTables,
+          frameOf(kind, 8, 8, [0x11, 0x11, 0x11]),
+          only(1, 0),
+          packed(value),
+          only(2, 0x10),
+          packed(value),
+          only(3, 0),
+          packed(red),
+        ]
+      )
+    )
+    assertEq(
+      image.fault.get.message,
+      "a scan names a DC Huffman table that is not defined",
+    )
+    assertEq(image.pixel(0, 0), (255, 107, 178))
+
+@test("an image of which nothing could be decoded is an error with a partial one allowed too")
+nothingDecoded()
+  nothing(bytes: Array[byte]) = isFaultOf(failure(bytes, lenient), bytes)
+  nothing([])
+  nothing([0x89, 0x50])
+  nothing(imageOf([]))
+  nothing(imageOf([flatSteps, flatTables, frame, scanOf(1), noCode]))
+  nothing(imageOf([flatSteps, flatTables, frame, scanOf(1)]))
+  nothing(imageOf([flatTables, frame, scanOf(1), block]))
+  nothing(sample("arithmetic"))
+  val bytes = sample("s420")
+  val (_, _, end) = segmentsOf(bytes).last
+  for n in 0..end do nothing(bytes.slice(0, n))
+
+@test("the limits of the options hold with a partial image allowed")
+limits()
+  val bytes = sample("progressive420")
+  val few = DecodeOptions(maxScans = 3, allowPartial = true)
+  assertEq(failure(bytes, few).kind, ErrorKind.TooLarge)
+  assertEq(
+    failure(bytes, DecodeOptions(maxPixels = 944, allowPartial = true)).kind,
+    ErrorKind.TooLarge,
+  )
+  // One block of the 15625 that the frame claims: only without the option is the file too short.
+  val claimed = imageOf(
+    [flatSteps, flatTables, frameOf(0xc0, 1000, 1000, [0x11]), scanOf(1), packed(flatBits(9))]
+  )
+  assertEq(failure(claimed).message, "the image is too short for its size")
+  val image = decoded(claimed, lenient)
+  assert(image.isPartial)
+  assertEq(
+    (image.pixel(7, 7), image.pixel(8, 0), image.pixel(999, 999)),
+    (gray(137), gray(128), gray(128)),
+  )
+
+@test("a partial image is laid out and turned as a whole one is")
+partialOptions()
+  val bytes = inserted(sample("s420"), 2, exif(6))
+  val cut = bytes.slice(0, bytes.length - 100)
+  val plain = partOf(cut)
+  val image = decoded(cut, DecodeOptions(PixelFormat.Bgra, 16, true, allowPartial = true))
+  assertEq((image.width, image.height, image.fault), (27, 35, plain.fault))
+  for y in 0..<27
+    for x in 0..<35 do assertEq(image.pixel(26 - y, x), plain.pixel(x, y))

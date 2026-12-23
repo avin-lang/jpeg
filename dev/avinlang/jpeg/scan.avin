@@ -12,7 +12,8 @@ private val ZigzagOrder: Array[int] = [
 private class Plane(val component: Component, isProgressive: bool)
   // The bytes to a row of samples.
   val stride: int = component.storedWide * 8
-  val samples: Array[byte] = Array.fill(stride * component.storedHigh * 8, 0)
+  // Grey, or no colour difference, until a scan says otherwise.
+  val samples: Array[byte] = Array.fill(stride * component.storedHigh * 8, 128)
   val coefficients: Array[i16] =
     Array.fill(if isProgressive then component.storedWide * component.storedHigh * 64 else 0, 0)
 
@@ -25,12 +26,28 @@ private class Plane(val component: Component, isProgressive: bool)
   // The DC value of the block before, which the next one is coded as a difference from.
   var predicted = 0
 
+  // For each block of a progressive image a bit for each coefficient that a scan had lost, or empty
+  // while there is none. A later scan's bits cannot be told apart without what an earlier one gave.
+  private var lost: Array[long] = Array.empty[long]()
+
   // Whether a scan has coded the component's DC coefficients.
   isCoded -> bool = lowest(0) >= 0
 
-  // Makes the samples of a progressive image's component from its coefficients.
+  // Whether scans have coded every bit of the component's coefficients.
+  isFinished -> bool = lowest.forall(low -> low == 0)
+
+  // Whether the block numbered `index` has lost any of the coefficients in `band`, a bit for each.
+  hasLost(index: int, band: long) -> bool = lost.length > 0 and (lost(index) & band) != 0
+
+  // Notes that the coefficients in `band` of the block numbered `index` are lost.
+  lose(index: int, band: long)
+    if lost.isEmpty then lost = Array.fill(component.storedWide * component.storedHigh, 0)
+    lost(index) = lost(index) | band
+
+  // Makes the samples of a progressive image's component from its coefficients. One that no scan
+  // coded stays grey.
   finish()
-    if coefficients.length > 0
+    if coefficients.length > 0 and isCoded
       val order = ZigzagOrder
       val block = Array.fill(64, 0)
       for down in 0..<component.blocksHigh
@@ -46,13 +63,21 @@ private class Plane(val component: Component, isProgressive: bool)
           if others == 0 then flatBlock(block(0), samples, at, stride)
           else transformBlock(block, samples, at, stride)
 
-// Decodes the entropy-coded data after one scan header.
+// Decodes the entropy-coded data after one scan header. A fault in it is an error, unless
+// `allowPartial`: then it is kept in `fault`, and the blocks it takes away are left as they were.
 private class ScanDecoder(
     private val segments: SegmentReader,
     private val frame: Frame,
     private val planes: Vector[Plane],
     private val scan: Scan,
+    private val allowPartial: bool,
 )
+  // The first fault passed over.
+  var fault: Option[JpegError] = None
+
+  // Whether any unit was decoded.
+  var hasDecoded = false
+
   private val data = segments.data
   private val bits: BitReader = BitReader(data, segments.position)
   private val block: Array[int] = Array.fill(64, 0)
@@ -62,26 +87,49 @@ private class ScanDecoder(
   // How many blocks, from the next one on, have no more coefficients in this scan's band.
   private var emptyBlocks = 0
 
+  // The scan's band of coefficients, a bit for each.
+  private val band: long = (long(-1) >>> long(63 - scan.last)) & (long(-1) << long(scan.first))
+
+  private val parts: Array[ScanPart] = scanParts(segments, planes, scan)
+
+  // A unit is a block where the scan has one component, and otherwise as many of each component as
+  // it is sampled times.
+  private val isAlone: bool = parts.length == 1
+  private val unitsWide: int =
+    if isAlone then parts(0).plane.component.blocksWide else frame.unitsWide
+  private val unitsHigh: int =
+    if isAlone then parts(0).plane.component.blocksHigh else frame.unitsHigh
+
+  // The first unit not decoded yet, counted along the rows.
+  private var reached = 0
+
   // Decodes the scan, leaving `segments` at the marker after it.
   run() -> Result[unit, JpegError]
-    prepare()?
-    units()?
+    prepare() match
+      Ok(_) -> units()?
+      Err(e) -> passOver(e)?
     segments.position = bits.at
-    segments.skipToMarker()
+    segments.skipToMarker(fault.isDefined)
+    Ok(())
+
+  // Keeps the fault `e` and goes on where a partial image is allowed, or answers it as the error.
+  private passOver(e: JpegError) -> Result[unit, JpegError]
+    if not allowPartial then return Err(e)
+    if fault.isEmpty then fault = Some(e)
     Ok(())
 
   private isSequential -> bool = not frame.progressive
 
-  // Checks that the scan comes where one like it may, and that the tables it needs are there.
+  // Checks that the scan comes where one like it may, and that the tables it needs are there, and
+  // then notes in the planes what it codes.
   private prepare() -> Result[unit, JpegError]
     for part in scan.components
       val plane = planes(part.index)
       val id = plane.component.id
       if isSequential or (scan.first == 0 and scan.high == 0)
         if plane.isCoded then return corrupt(s"two scans code the component $id", scan.offset)
-        segments.steps(plane.component.stepsIndex) match
-          Some(steps) -> plane.steps = steps
-          None -> return corrupt(s"the component $id has no quantization table", scan.offset)
+        if segments.steps(plane.component.stepsIndex).isEmpty
+          return corrupt(s"the component $id has no quantization table", scan.offset)
       if scan.first > 0 and not plane.isCoded
         return corrupt(
           s"a scan codes AC coefficients of the component $id before its DC",
@@ -91,47 +139,107 @@ private class ScanDecoder(
       for k in scan.first..scan.last
         if plane.lowest(k) != before
           return corrupt(s"a scan codes bits of the component $id out of their order", scan.offset)
-        plane.lowest(k) = scan.low
       if scan.first == 0 and scan.high == 0 and segments.dcTables(part.dcTable).isEmpty
         return corrupt("a scan names a DC Huffman table that is not defined", scan.offset)
       if scan.last > 0 and segments.acTables(part.acTable).isEmpty
         return corrupt("a scan names an AC Huffman table that is not defined", scan.offset)
+    for part in parts
+      if scan.first == 0 and scan.high == 0
+        part.plane.steps = segments.steps(part.plane.component.stepsIndex).get
+      for k in scan.first..scan.last do part.plane.lowest(k) = scan.low
     Ok(())
 
-  // Decodes every unit: a block where the scan has one component, and otherwise as many of each
-  // component as it is sampled times.
+  // Decodes every unit, an interval between restart markers at a time, or all of them as one where
+  // there are no such markers. A fault passed over loses the units up to the next interval found.
   private units() -> Result[unit, JpegError]
-    val parts = scan.components.map(
-      part ->
-        ScanPart(
-          planes(part.index),
-          segments.dcTables(part.dcTable).getOrElse(NoTable),
-          segments.acTables(part.acTable).getOrElse(NoTable),
-        ),
-    ).toArray()
-    val alone = parts.length == 1
-    val wide = if alone then parts(0).plane.component.blocksWide else frame.unitsWide
-    val high = if alone then parts(0).plane.component.blocksHigh else frame.unitsHigh
-    val interval = segments.restartInterval
-    var untilRestart = interval
-    var restarts = 0
+    val total = unitsWide * unitsHigh
+    val length = if segments.restartInterval > 0 then segments.restartInterval else total
+    val intervals = ceilingDiv(total, length)
     for plane in planes do plane.predicted = 0
-    for down in 0..<high
-      for across in 0..<wide
-        if interval > 0
-          if untilRestart == 0
-            restart(restarts)?
-            restarts = (restarts + 1) & 7
-            untilRestart = interval
-          untilRestart -= 1
-        val isWhole =
-          if alone then decodeBlock(parts(0), across, down)
-          else unitBlocks(parts, across, down)
-        if bits.overran then return ended()
-        if not isWhole then return corrupt("the scan's data is not a block", bits.at)
+    var number = 0
+    while number < intervals
+      val until = total.min((number + 1) * length)
+      val outcome = interval(until) match
+        Ok(_) -> if until < total then restart(number & 7) else Ok(())
+        Err(e) -> Err(e)
+      number += 1
+      if outcome is Err(e)
+        passOver(e)?
+        number = resume(number, intervals)
+        val next = total.min(number * length)
+        loseUnits(next)
+        reached = next
     Ok(())
 
-  private unitBlocks(parts: Array[ScanPart], across: int, down: int) -> bool
+  // Decodes the units from the one reached up to `until`.
+  private interval(until: int) -> Result[unit, JpegError]
+    var across = reached rem unitsWide
+    var down = reached div unitsWide
+    while reached < until
+      val isWhole =
+        if isAlone then decodeBlock(parts(0), across, down)
+        else unitBlocks(across, down)
+      if bits.overran then return ended()
+      if not isWhole then return corrupt("the scan's data is not a block", bits.at)
+      hasDecoded = true
+      reached += 1
+      across += 1
+      if across == unitsWide
+        across = 0
+        down += 1
+    Ok(())
+
+  // Goes past the next restart marker that begins one of the scan's `count` intervals from the one
+  // numbered `due` on, and answers which it begins, or `count` where the scan has no more. Markers are
+  // numbered round from 0 to 7, so one up to five ahead of the marker due says that intervals are
+  // missing, and the one or two numbers before it a marker already passed.
+  private resume(due: int, count: int) -> int
+    var at = bits.at
+    while due < count and at + 1 < data.length
+      if data(at) == 0xff
+        val m = int(data(at + 1))
+        if mayFollowScan(m) then return count
+        if isRestart(m)
+          val ahead = (m - 0xd0 - (due - 1)) & 7
+          if ahead < 6 and due + ahead < count
+            startInterval(at + 2)
+            return due + ahead
+      at += 1
+    count
+
+  // Leaves the units from the one reached up to `until` without what this scan has of them. Only the
+  // first of them can have been decoded in part.
+  private loseUnits(until: int)
+    block.fillInPlace(0)
+    // In a sequential image the units after the first are untouched, and no other scan has them.
+    val end = if isSequential then until.min(reached + 1) else until
+    for i in reached..<end
+      for part in parts
+        val component = part.plane.component
+        val wide = if isAlone then 1 else component.horizontal
+        val high = if isAlone then 1 else component.vertical
+        for v in 0..<high
+          for h in 0..<wide do loseBlock(
+            part.plane,
+            i rem unitsWide * wide + h,
+            i div unitsWide * high + v,
+            i == reached,
+          )
+
+  private loseBlock(plane: Plane, across: int, down: int, isStarted: bool)
+    if isSequential then flatBlock(
+      0,
+      plane.samples,
+      (down * plane.stride + across) * 8,
+      plane.stride,
+    )
+    else
+      val index = down * plane.component.storedWide + across
+      plane.lose(index, band)
+      if isStarted and scan.high == 0
+        for k in scan.first..scan.last do plane.coefficients(index * 64 + k) = 0
+
+  private unitBlocks(across: int, down: int) -> bool
     for i in 0..<parts.length
       val part = parts(i)
       val component = part.plane.component
@@ -158,12 +266,17 @@ private class ScanDecoder(
     if at + 1 >= data.length then return truncated("the image ends inside a scan", data.length)
     if data(at) != 0xff or int(data(at + 1)) != 0xd0 + number
       return corrupt(s"the scan does not have the marker RST$number where it is due", at)
-    bits.restart(at + 2)
-    emptyBlocks = 0
-    for plane in planes do plane.predicted = 0
+    startInterval(at + 2)
     Ok(())
 
-  // Decodes the block `across` and `down` in its component, or answers `false` where the bits are none.
+  // Goes on from the offset `from`, with nothing kept of the blocks before.
+  private startInterval(from: int)
+    bits.restart(from)
+    emptyBlocks = 0
+    for plane in planes do plane.predicted = 0
+
+  // Decodes the block `across` and `down` in its component, or answers `false` where the bits are none
+  // or an earlier scan has lost what they add to.
   private decodeBlock(part: ScanPart, across: int, down: int) -> bool
     val plane = part.plane
     if isSequential
@@ -179,16 +292,20 @@ private class ScanDecoder(
         block.fillInPlace(0)
       true
     else
-      val at = (down * plane.component.storedWide + across) * 64
+      val index = down * plane.component.storedWide + across
+      val at = index * 64
       if scan.first > 0
         if scan.high == 0 then firstBand(part.acTable, plane.coefficients, at)
+        elif plane.hasLost(index, band) then false
         else refinedBand(part.acTable, plane.coefficients, at)
       elif scan.high == 0
         val isValue = dcValue(part)
         plane.coefficients(at) = i16.wrap(plane.predicted << scan.low)
         isValue
       else
-        if bits.takeBit() then plane.coefficients(at) = plane.coefficients(at) | i16.wrap(step)
+        // Every block has one bit here, so a lost one's is read and left.
+        if bits.takeBit() and not plane.hasLost(index, band)
+          plane.coefficients(at) = plane.coefficients(at) | i16.wrap(step)
         true
 
   // Reads the next block's DC value into its plane's `predicted`.
@@ -266,6 +383,16 @@ private class ScanDecoder(
 
 // A component of a scan with the tables its blocks are read by.
 private class ScanPart(val plane: Plane, val dcTable: HuffmanTable, val acTable: HuffmanTable)
+
+private scanParts(segments: SegmentReader, planes: Vector[Plane], scan: Scan) -> Array[ScanPart] =
+  scan.components.map(
+    part ->
+      ScanPart(
+        planes(part.index),
+        segments.dcTables(part.dcTable).getOrElse(NoTable),
+        segments.acTables(part.acTable).getOrElse(NoTable),
+      ),
+  ).toArray()
 
 // What stands for a table a scan has no use for: no bits are a code of it.
 private val NoTable: HuffmanTable = HuffmanTable(

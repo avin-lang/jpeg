@@ -12,7 +12,9 @@ readInfo(data: Array[byte]) -> Result[Info, JpegError]
     Some(_) -> Ok(segments.info(segments.frame.get))
     None -> corrupt("the image has no scan", segments.position)
 
-// Decodes the image in `data`, baseline or progressive, of 8-bit samples, into packed pixels.
+// Decodes the image in `data`, baseline or progressive, of 8-bit samples, into packed pixels. An image
+// whose data is all there is whole without its EOI marker. One that is not is an error, or with
+// `allowPartial` what could be decoded of it, with the reason in its `fault`.
 decode(data: Array[byte], options: DecodeOptions = DecodeOptions()) -> Result[Image, JpegError]
   require options.rowAlignment >= 1, "rowAlignment is at least 1"
   val segments = SegmentReader(data)
@@ -23,6 +25,8 @@ decode(data: Array[byte], options: DecodeOptions = DecodeOptions()) -> Result[Im
   checkSize(frame, options, data.length, segments.position)?
   val planes = frame.components.map(c -> Plane(c, frame.progressive))
   var scans = 0
+  var hasDecoded = false
+  var fault: Option[JpegError] = None
   while scan is Some(next) do
     scans += 1
     if scans > options.maxScans
@@ -33,20 +37,34 @@ decode(data: Array[byte], options: DecodeOptions = DecodeOptions()) -> Result[Im
           next.offset,
         )
       )
-    ScanDecoder(segments, frame, planes, next).run()?
-    scan = segments.nextScan()?
-  for plane in planes
-    if not plane.isCoded
-      return corrupt(
-        s"the image ends with no scan of the component ${plane.component.id}",
-        segments.position,
-      )
-    plane.finish()
-  Ok(assemble(segments, frame, planes, options))
+    val decoder = ScanDecoder(segments, frame, planes, next, options.allowPartial)
+    decoder.run()?
+    hasDecoded = hasDecoded or decoder.hasDecoded
+    fault = fault.orElse(decoder.fault)
+    scan = segments.nextScan() match
+      Ok(found) -> found
+      Err(e) ->
+        // Where the bytes end with nothing left to come, only the EOI marker is missing.
+        if e.kind is not ErrorKind.Truncated or not planes.forall(p -> p.isFinished)
+          if not options.allowPartial then return Err(e)
+          fault = fault.orElse(Some(e))
+        None
+  if planes.find(p -> not p.isCoded) is Some(plane) and fault.isEmpty
+    val e = JpegError(
+      ErrorKind.Corrupt,
+      s"the image ends with no scan of the component ${plane.component.id}",
+      segments.position,
+    )
+    if not options.allowPartial then return Err(e)
+    fault = Some(e)
+  if fault is Some(e) and not hasDecoded then return Err(e)
+  for plane in planes do plane.finish()
+  Ok(assemble(segments, frame, planes, options, fault))
 
 // Checks the image against what the options allow and what `length` bytes can hold. Every
 // block takes a bit at the least, which bounds what a small file makes the decoder
-// allocate whatever size it claims.
+// allocate whatever size it claims; but a file cut short holds fewer blocks than it claims, so where
+// a partial image is allowed the options alone bound it.
 private checkSize(
     frame: Frame,
     options: DecodeOptions,
@@ -67,7 +85,7 @@ private checkSize(
     s"more than the ${options.maxPixels} pixels allowed"
   )
   val blocks = frame.components.map(c -> long(c.blocksWide) * long(c.blocksHigh)).sum
-  if blocks > long(length - at) * 8 then return truncated(
+  if not options.allowPartial and blocks > long(length - at) * 8 then return truncated(
     "the image is too short for its size",
     length,
   )
@@ -94,6 +112,7 @@ private assemble(
     frame: Frame,
     planes: Vector[Plane],
     options: DecodeOptions,
+    fault: Option[JpegError],
 ) -> Image
   val info = segments.info(frame)
   val orientation = if options.applyOrientation then info.orientation else 1
@@ -110,7 +129,7 @@ private assemble(
   for y in 0..<frame.height
     for i in 0..<rows.length do rows(i).moveTo(y)
     writer.write(rows, frame.width, placement(orientation, y, width, height, size, stride))
-  Image(width, height, stride, format, pixels, info)
+  Image(width, height, stride, format, pixels, info, fault)
 
 // Where the stored row `y` goes in an upright image of `width` by `height` pixels.
 private placement(

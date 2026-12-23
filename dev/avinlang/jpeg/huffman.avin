@@ -63,8 +63,9 @@ private huffmanTable(data: Array[byte], at: int, total: int) -> Option[HuffmanTa
   Some(HuffmanTable(lookup, coefficients, limit, offset, symbols))
 
 // Reads the bits of entropy-coded data from `position` in `data`, highest first, taking out the zero
-// byte stuffed after each 0xFF. It stops at a marker or the data's end and gives zero bits from
-// there on, counting them, so a decoder asks `overran` now and then rather than at every bit.
+// byte stuffed after each 0xFF, and the fill where there are several 0xFF bytes before it. It stops
+// at a marker or the data's end and gives zero bits from there on, counting them, so a decoder asks
+// `overran` now and then rather than at every bit.
 private class BitReader(private val data: Array[byte], private var position: int)
   private var bits: long = 0
   private var count = 0
@@ -100,8 +101,13 @@ private class BitReader(private val data: Array[byte], private var position: int
           held = (held << 8) | 0xff
           p += 2
         else
-          held = held << 8
-          padding += 8
+          val stuffed = stuffedAfter(p)
+          if stuffed > 0
+            held = (held << 8) | 0xff
+            p = stuffed + 1
+          else
+            held = held << 8
+            padding += 8
       else
         held = held << 8
         padding += 8
@@ -109,6 +115,13 @@ private class BitReader(private val data: Array[byte], private var position: int
     position = p
     bits = held
     count = n
+
+  // Where the zero stuffed after a run of 0xFF bytes from `from` lies, or 0 where the run ends in a
+  // marker or at the data's end. All but the run's last byte are fill.
+  private stuffedAfter(from: int) -> int
+    var p = from
+    while p < data.length and data(p) == 0xff do p += 1
+    if p < data.length and data(p) == 0 then p else 0
 
   // The next `n` bits, 0 to 16 of them.
   take(n: int) -> int

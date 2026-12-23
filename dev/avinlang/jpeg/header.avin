@@ -18,6 +18,14 @@ private isRestart(marker: int) -> bool = 0xd0 <= marker <= 0xd7
 private isFrame(marker: int) -> bool =
   0xc0 <= marker <= 0xcf and marker != DefineHuffman and marker != 0xc8 and marker != 0xcc
 
+// Whether `marker` begins an application's segment or a comment, which decoding can do without.
+private isAside(marker: int) -> bool = 0xe0 <= marker <= 0xef or marker == 0xfe
+
+// Whether `marker` is one that an image can have after a scan: a segment that may lie between two
+// scans, the next scan, or the end.
+private mayFollowScan(marker: int) -> bool =
+  EndOfImage <= marker <= DefineRestart or marker == DefineHuffman or isAside(marker)
+
 private markerName(marker: int) -> string = marker match
   0xc4 -> "DHT"
   0xcc -> "DAC"
@@ -114,29 +122,35 @@ private class SegmentReader(val data: Array[byte])
     position = 2
     Ok(())
 
-  // The next marker, past any 0xFF bytes filling up to it, leaving `position` after it.
+  // The next marker, past any 0xFF bytes filling up to it and any bytes before it that are none,
+  // leaving `position` after it.
   private marker() -> Result[int, JpegError]
-    if position < data.length and data(position) != 0xff
-      return corrupt(
-        s"expected a marker, found the byte 0x${int(data(position)).toRadix(16)}",
-        position,
-      )
-    while position < data.length and data(position) == 0xff do position += 1
+    val from = position
+    skipFill()
+    if position < data.length and (position == from or data(position) == 0)
+      skipToMarker(false)
+      skipFill()
     if position >= data.length then return truncated(
       "the image ends before its EOI marker",
       data.length,
     )
     val m = int(data(position))
-    if m == 0 then return corrupt("expected a marker, found a stuffed zero", position)
     position += 1
     Ok(m)
 
-  // Passes over what is left of a scan's data, to the next marker that is not part of it.
-  skipToMarker()
+  private skipFill()
+    while position < data.length and data(position) == 0xff do position += 1
+
+  // Passes over bytes that belong to no segment, such as what is left of a scan's data, up to the
+  // next marker that a segment or the image's end begins with. In a scan known to be damaged,
+  // `isDamaged`, a marker that cannot follow a scan is taken for more of the damage.
+  skipToMarker(isDamaged: bool)
     while position + 1 < data.length
       if data(position) == 0xff
         val m = int(data(position + 1))
-        if m != 0 and m != 0xff and not isRestart(m) then return
+        val isMarker =
+          if isDamaged then mayFollowScan(m) else m >= 0xc0 and m != 0xff and not isRestart(m)
+        if isMarker then return
       position += 1
     position = data.length
 
@@ -150,7 +164,9 @@ private class SegmentReader(val data: Array[byte])
         return corrupt(s"the marker ${markerName(m)} is out of place", at)
       if position + 2 > data.length
         return truncated(s"the image ends inside a ${markerName(m)} segment", data.length)
-      val length = u16(position)
+      // The length counts its own two bytes. What a wrong one leaves over is passed over with the
+      // bytes before the next marker.
+      val length = if isAside(m) then u16(position).max(2) else u16(position)
       if length < 2 then return corrupt(
         s"a ${markerName(m)} segment has the impossible length $length",
         at,
@@ -298,11 +314,6 @@ private class SegmentReader(val data: Array[byte])
         return corrupt(s"a component is sampled $horizontal by $vertical times", at)
       if int(data(from + 8 + 3 * i)) > 3
         return corrupt("a component names a quantization table there is not", at)
-      for j in 0..<i
-        if data(from + 6 + 3 * i) == data(from + 6 + 3 * j) then return corrupt(
-          "two components have one number",
-          at,
-        )
       maxHorizontal = maxHorizontal.max(horizontal)
       maxVertical = maxVertical.max(vertical)
     val unitsWide = ceilingDiv(width, 8 * maxHorizontal)
@@ -346,13 +357,21 @@ private class SegmentReader(val data: Array[byte])
     for i in 0..<count
       val id = int(data(from + 1 + 2 * i))
       val tables = int(data(from + 2 + 2 * i))
-      val index = shape.components.indexWhere(c -> c.id == id)
-      if index < 0 then return corrupt(
+      val named = shape.components.indices.filter(j -> shape.components(j).id == id)
+      if named.isEmpty then return corrupt(
         s"a scan names the component $id, which the frame does not have",
         at,
       )
-      if i > 0 and index <= chosen(i - 1).index
-        return corrupt("a scan's components are not in the frame's order", at)
+      if named.length > 1 and count < shape.components.length
+        return corrupt(
+          s"a scan names the component $id, and the frame has ${named.length} of them",
+          at,
+        )
+      // A scan of all the components has them in the frame's order, whichever of them share a number.
+      val after = if i == 0 then -1 else chosen(i - 1).index
+      val index = named.find(j -> j > after) match
+        Some(j) -> j
+        None -> return corrupt("a scan's components are not in the frame's order", at)
       if (tables >> 4) > 3 or (tables & 15) > 3
         return corrupt("a scan names a Huffman table there is not", at)
       chosen.addOne(ScanComponent(index, tables >> 4, tables & 15))

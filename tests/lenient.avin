@@ -1,0 +1,113 @@
+module tests
+
+// Files that break the format in ways that leave no doubt what the image is: they decode as the whole
+// images they are.
+import dev.avinlang.jpeg.{ColorSpace, ErrorKind}
+
+// Checks that `bytes` decode to the whole image that the sample `name` does.
+decodesAs(name: string, bytes: Array[byte])
+  val image = decoded(bytes)
+  assert(image.pixels == decoded(sample(name)).pixels, name)
+  assertEq(image.fault, None)
+
+// Where the scan headers of `bytes` begin.
+scansOf(bytes: Array[byte]) -> Vector[int] =
+  (placeOf(bytes, 0xda)..<(bytes.length - 1)).filter(
+    i -> bytes(i) == 0xff and bytes(i + 1) == 0xda
+  ).toVector
+
+@test("an image without its EOI marker is whole, whatever bytes come instead of it")
+missingEnd()
+  for name in ["s420", "separate_scans", "restart_rows", "progressive420", "progressive_restart"]
+    val bytes = sample(name)
+    val cut = bytes.slice(0, bytes.length - 2)
+    decodesAs(name, cut)
+    for more in Vector[Array[byte]](
+      [0xff],
+      [0, 0, 0, 0],
+      [1, 2, 0xff, 0x37, 3],
+      [0xff, 0xd9, 0xff, 0xd8, 1],
+      segment(0xfe, [1, 2, 3]),
+      [0xff, 0xfe, 0, 9, 1],
+      [0xff, 0xda, 0],
+    ) do decodesAs(name, joined([cut, more]))
+
+@test("a progressive image that ends between two scans is not whole")
+missingScan()
+  val bytes = sample("progressive420")
+  val scans = scansOf(bytes)
+  for at in scans.drop(1)
+    val e = failure(bytes.slice(0, at))
+    assertEq((e.kind, e.message), (ErrorKind.Truncated, "the image ends before its EOI marker"))
+  val separate = sample("separate_scans")
+  assertEq(failure(separate.slice(0, scansOf(separate).last)).kind, ErrorKind.Truncated)
+
+@test("bytes between two segments that are no marker are passed over")
+strayBytes()
+  for name in ["s420", "progressive420"]
+    val bytes = sample(name)
+    for (_, from, _) in segmentsOf(bytes)
+      for stray in Vector[Array[byte]](
+        [0],
+        [0x12, 0x34],
+        [0xff, 0],
+        [0xff, 0xff, 0],
+        [0, 0xff, 0x37, 0xff, 0xd3, 5],
+        [1, 0xff],
+      ) do decodesAs(name, inserted(bytes, from, stray))
+
+@test("an APP or COM segment whose length is too short is passed over with the bytes left out")
+shortLengths()
+  val bytes = sample("s422")
+  for marker in [0xe5, 0xef, 0xfe]
+    val whole = segment(marker, Vector.tabulate(20, i -> i))
+    for length in 0..22 do decodesAs(
+      "s422",
+      inserted(bytes, placeOf(bytes, 0xdb), changed(whole, 3, length)),
+    )
+
+@test("0xFF bytes filling up to a marker or doubled in the data are passed over")
+fill()
+  for name in ["quality100", "restart_blocks", "progressive_restart"]
+    val bytes = sample(name)
+    val out = Buffer[byte]()
+    val (_, _, start) = segmentsOf(bytes).last
+    var added = 0
+    for i in 0..<bytes.length
+      out.addOne(bytes(i))
+      if i >= start and bytes(i) == 0xff
+        for _ in 0..(i rem 3) do out.addOne(0xff)
+        added += 1
+    assert(added > 1)
+    decodesAs(name, out.toArray())
+
+// The sample `s444`, of one scan, with its three components numbered `ids` in the frame and the scan.
+numbered(ids: Vector[int]) -> Array[byte]
+  var bytes = sample("s444")
+  val frame = placeOf(bytes, 0xc0)
+  val scan = placeOf(bytes, 0xda)
+  for i in 0..<3
+    bytes = changed(bytes, frame + 10 + 3 * i, ids(i))
+    bytes = changed(bytes, scan + 5 + 2 * i, ids(i))
+  bytes
+
+@test("components are known by any numbers, even where they share one, when a scan has them all")
+componentNumbers()
+  for ids in [[0, 1, 2], [1, 34, 35], [7, 3, 5], [0, 0, 0], [1, 1, 1], [1, 2, 2], [1, 2, 1]]
+    decodesAs("s444", numbered(ids))
+    decodesAs("s444", without(numbered(ids), 0xe0))
+  // A JFIF segment says the components are YCbCr, however they are numbered.
+  decodesAs("s444", numbered([0x52, 0x47, 0x42]))
+
+@test("a JFIF segment is believed before an Adobe one about three components, in either order")
+disagreeing()
+  val adobe = segment(0xee, [0x41, 0x64, 0x6f, 0x62, 0x65, 0, 100, 0, 0, 0, 0, 0])
+  val base = sample("s444")
+  assertEq(infoOf(inserted(without(base, 0xe0), 2, adobe)).colorSpace, ColorSpace.Rgb)
+  for at in [2, placeOf(base, 0xc0)]
+    val both = inserted(base, at, adobe)
+    assertEq(infoOf(both).colorSpace, ColorSpace.YCbCr)
+    decodesAs("s444", both)
+  // Four components are never JFIF's, so there the Adobe segment is believed.
+  val inks = inserted(sample("ycck444"), 2, jfif(1, 72, 72))
+  assertEq(infoOf(inks).colorSpace, ColorSpace.Ycck)

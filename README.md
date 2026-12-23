@@ -30,6 +30,7 @@ out:
 | `applyOrientation` | `false` | Turn the pixels upright as the image's Exif orientation says |
 | `maxPixels` | `100000000` | A larger image is refused before anything is allocated for it |
 | `maxScans` | `500` | An image of more scans is refused at the first beyond them |
+| `allowPartial` | `false` | Give what can be decoded of a broken image instead of an error |
 
 `Bgra` is the layout of cairo's `Argb32` and `Rgb24` on a little-endian machine, and its stride is one
 cairo takes:
@@ -75,9 +76,36 @@ wrong, and its `offset` where that was noticed.
 println(jpeg.decode(bytes.slice(0, 1000)).err.get)
 ```
 
-prints `the image ends inside a scan at byte 1000` for a photograph cut short there. An image that
-ends early is an error even where some of it could be shown. Broken Exif data is the exception: it
-counts as absent, since the image does not need it.
+prints `the image ends inside a scan at byte 1000` for a photograph cut short there.
+
+### Part of an image
+
+With `allowPartial` an image that ends early, or whose data is corrupt, gives what could be decoded of
+it. Its `fault` is then a `JpegError` for the first thing found wrong, and `None` for a whole image:
+
+```
+val image = jpeg.decode(bytes.slice(0, 1000), DecodeOptions(allowPartial = true)).ok.get
+if image.fault is Some(e) then println(s"only part of the image: $e")
+```
+
+The blocks that are missing are grey, or in a progressive image that lacks only its later scans,
+coarser. Where the image has restart markers, decoding goes on at the next one after a fault. An image
+of which nothing could be decoded is still an error, and so is one beyond `maxPixels` or `maxScans`.
+Without the option a file too short for the size it claims is refused before anything is allocated;
+with it `maxPixels` is the only bound on that.
+
+### Faults that do not matter
+
+Some files break the rules in ways that leave no doubt what the image is, and decode as whole images:
+
+- The EOI marker is missing after the last of the image's data, or other bytes follow it
+- Bytes that are no marker lie between two segments, or extra `0xFF` bytes in a scan or before a marker
+- The length of an APP or COM segment is too short. One that is too long hides what comes after it, so
+  the image is broken where it needs that
+- The components have numbers other than 1, 2 and 3, or share one, where a scan has all of them
+- A JFIF and an Adobe segment disagree: three components are YCbCr, as JFIF has them, and four are what
+  the Adobe segment says
+- Exif data is broken: it counts as absent
 
 ## Speed
 

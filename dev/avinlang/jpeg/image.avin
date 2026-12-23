@@ -77,17 +77,25 @@ impl PixelFormat
 // says. An image of more than `maxPixels` pixels is refused before anything is allocated for it, and
 // one of more than `maxScans` scans when the first beyond them is met: a few bytes can ask for a
 // great deal of either.
+//
+// With `allowPartial` a fault met once some of the image is decoded is no error: the rest stays grey, or
+// coarser where a progressive image lacks only its later scans, and the image's `fault` says what was
+// wrong. Decoding goes on at the next restart marker where the image has them. A file cut short may then
+// claim any size, so `maxPixels` alone bounds what is allocated for it.
 data DecodeOptions(
     format: PixelFormat = PixelFormat.Rgb,
     rowAlignment: int = 1,
     applyOrientation: bool = false,
     maxPixels: long = 100000000,
     maxScans: int = 500,
+    allowPartial: bool = false,
 )
 
 // A decoded image: `height` rows of `width` pixels from the top, each row beginning `stride` bytes
 // after the one before it. `width` and `height` are those of the pixels, so where the orientation was
 // applied they are the upright ones. `info` is the header's account of the image as it was stored.
+// `fault` is `None` for a whole image; for a partial one, which only `allowPartial` lets through, it is
+// the first fault met.
 data Image(
     width: int,
     height: int,
@@ -95,9 +103,13 @@ data Image(
     format: PixelFormat,
     pixels: Array[byte],
     info: Info,
+    fault: Option[JpegError],
 )
 
 impl Image
+  // Whether some of the image could not be decoded, for the reason `fault` gives.
+  isPartial -> bool = fault.isDefined
+
   // The red, green and blue of the pixel `x` from the left and `y` from the top.
   pixel(x: int, y: int) -> (int, int, int)
     require 0 <= x < width and 0 <= y < height, s"pixel ($x, $y) is outside an image of $width by $height"

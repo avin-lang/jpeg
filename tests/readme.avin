@@ -28,3 +28,13 @@ readmeError()
     s"${jpeg.decode(bytes.slice(0, 1000)).err.get}",
     "the image ends inside a scan at byte 1000",
   )
+
+@test("the README's part of that image has the same error for its fault")
+readmePartial()
+  val bytes = sample("quality100")
+  val image = jpeg.decode(bytes.slice(0, 1000), DecodeOptions(allowPartial = true)).ok.get
+  if image.fault is Some(e) then assertEq(
+    s"only part of the image: $e",
+    "only part of the image: the image ends inside a scan at byte 1000",
+  )
+  else fail("the image is whole")
