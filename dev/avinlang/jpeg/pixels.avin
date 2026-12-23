@@ -26,7 +26,9 @@ private class Row(plane: Plane, private val frame: Frame)
       else mix(near * stride, far * stride, if y.isOdd then 2 else 1)
     else
       val row = (y * component.vertical div frame.maxVertical) * stride
-      for x in 0..<frame.width do widened(x) = source(row + x * component.horizontal div frame.maxHorizontal)
+      for x in 0..<frame.width do widened(x) = source(
+        row + x * component.horizontal div frame.maxHorizontal
+      )
 
   private mix(near: int, far: int, rounding: int)
     for x in 0..<frame.width
@@ -50,9 +52,12 @@ private class Row(plane: Plane, private val frame: Frame)
     var before = 3 * int(from(near)) + int(from(far))
     var here = before
     for x in 0..last
-      val after = if x < last then 3 * int(from(near + x + 1)) + int(from(far + x + 1)) else here
-      to(2 * x) = byte((3 * here + before + 8) >> 4)
-      to(2 * x + 1) = byte((3 * here + after + 7) >> 4)
+      val after = if x < last then 3 * int(
+        from(near +% x +% 1)
+      ) + int(from(far +% x +% 1)) else here
+      // No sum passes 16 times 255, so none is lost to the mask, which spares the conversion its check.
+      to(2 *% x) = byte(((3 *% here +% before +% 8) >> 4) & 0xff)
+      to(2 *% x +% 1) = byte(((3 *% here +% after +% 7) >> 4) & 0xff)
       before = here
       here = after
 
@@ -68,7 +73,7 @@ private class PixelWriter(
     private val colorSpace: ColorSpace,
     private val isInverted: bool,
     private val format: PixelFormat,
-    private val pixels: Array[byte]
+    private val pixels: Array[byte],
 )
   private val redAt: int = if format is PixelFormat.Bgra then 2 else 0
   private val blueAt: int = 2 - redAt
@@ -114,13 +119,13 @@ private class PixelWriter(
     val crAt = third.at
     var at = to.start
     for x in 0..<width
-      val y = (int(ys(yAt + x)) << 16) + 32768
-      val cb = int(cbs(cbAt + x)) - 128
-      val cr = int(crs(crAt + x)) - 128
-      out(at + red) = clamped((y + 91881 * cr) >> 16)
-      out(at + 1) = clamped((y - 22554 * cb - 46802 * cr) >> 16)
-      out(at + blue) = clamped((y + 116130 * cb) >> 16)
-      at += step
+      val y = (int(ys(yAt +% x)) << 16) +% 32768
+      val cb = int(cbs(cbAt +% x)) -% 128
+      val cr = int(crs(crAt +% x)) -% 128
+      out(at +% red) = clamped((y +% 91881 *% cr) >> 16)
+      out(at +% 1) = clamped((y -% 22554 *% cb -% 46802 *% cr) >> 16)
+      out(at +% blue) = clamped((y +% 116130 *% cb) >> 16)
+      at = at +% step
 
   // Four inks, where 0 is none of an ink, or all of it where the samples are inverted. What is left of
   // each colour is what its own ink and the black one both let through.

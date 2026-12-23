@@ -27,33 +27,59 @@ decode(data: Array[byte], options: DecodeOptions = DecodeOptions()) -> Result[Im
     scans += 1
     if scans > options.maxScans
       return Err(
-        JpegError(ErrorKind.TooLarge, s"the image has more than the ${options.maxScans} scans allowed", next.offset)
+        JpegError(
+          ErrorKind.TooLarge,
+          s"the image has more than the ${options.maxScans} scans allowed",
+          next.offset,
+        )
       )
     ScanDecoder(segments, frame, planes, next).run()?
     scan = segments.nextScan()?
   for plane in planes
     if not plane.isCoded
-      return corrupt(s"the image ends with no scan of the component ${plane.component.id}", segments.position)
+      return corrupt(
+        s"the image ends with no scan of the component ${plane.component.id}",
+        segments.position,
+      )
     plane.finish()
   Ok(assemble(segments, frame, planes, options))
 
 // Checks the image against what the options allow and what `length` bytes can hold. Every
 // block takes a bit at the least, which bounds what a small file makes the decoder
 // allocate whatever size it claims.
-private checkSize(frame: Frame, options: DecodeOptions, length: int, at: int) -> Result[unit, JpegError]
+private checkSize(
+    frame: Frame,
+    options: DecodeOptions,
+    length: int,
+    at: int,
+) -> Result[unit, JpegError]
   tooLarge(why: string) -> Result[unit, JpegError] =
-    Err(JpegError(ErrorKind.TooLarge, s"the image is ${frame.width} by ${frame.height} pixels, $why", at))
+    Err(
+      JpegError(
+        ErrorKind.TooLarge,
+        s"the image is ${frame.width} by ${frame.height} pixels, $why",
+        at,
+      )
+    )
 
   val pixels = long(frame.width) * long(frame.height)
-  if pixels > options.maxPixels then return tooLarge(s"more than the ${options.maxPixels} pixels allowed")
+  if pixels > options.maxPixels then return tooLarge(
+    s"more than the ${options.maxPixels} pixels allowed"
+  )
   val blocks = frame.components.map(c -> long(c.blocksWide) * long(c.blocksHigh)).sum
-  if blocks > long(length - at) * 8 then return truncated("the image is too short for its size", length)
+  if blocks > long(length - at) * 8 then return truncated(
+    "the image is too short for its size",
+    length,
+  )
   val upright = options.applyOrientation
   val limit = long(int.MaxValue)
   // A turned image has rows of either length; the longer total is refused for both.
-  val most = (rowBytes(frame.width, options) * long(frame.height)).max(rowBytes(frame.height, options) * long(frame.width))
+  val most = (
+    rowBytes(frame.width, options) * long(frame.height)
+  ).max(rowBytes(frame.height, options) * long(frame.width))
   val stored = frame.components.map(c -> long(c.storedWide) * long(c.storedHigh) * 64).max
-  if (if upright then most else rowBytes(frame.width, options) * long(frame.height)) > limit or stored > limit
+  if ((if upright then most else rowBytes(frame.width, options) * long(frame.height)) > limit
+      or stored > limit)
     return tooLarge("more than an array of bytes can hold")
   Ok(())
 
@@ -87,7 +113,14 @@ private assemble(
   Image(width, height, stride, format, pixels, info)
 
 // Where the stored row `y` goes in an upright image of `width` by `height` pixels.
-private placement(orientation: int, y: int, width: int, height: int, size: int, stride: int) -> Placement
+private placement(
+    orientation: int,
+    y: int,
+    width: int,
+    height: int,
+    size: int,
+    stride: int,
+) -> Placement
   val right = (width - 1) * size
   val bottom = (height - 1) * stride
   orientation match

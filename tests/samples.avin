@@ -54,7 +54,8 @@ greatestDifference(name: string) -> int
   for y in 0..<image.height
     for x in 0..<image.width
       for c in 0..<3
-        val at = (y * picture.width + x) * picture.channels + (if picture.channels == 3 then c else 0)
+        val at = (y * picture.width + x) * picture.channels
+          + (if picture.channels == 3 then c else 0)
         val difference = int(image.pixels(y * image.stride + x * 3 + c)) - int(picture.samples(at))
         greatest = greatest.max(difference.abs)
   greatest
@@ -96,13 +97,24 @@ separateScans() = matches(["separate_scans"])
 
 @test("progressive images decode, in every colour space and with restarts")
 progressive()
-  matches(["progressive420", "progressive444", "progressive_gray", "progressive_restart", "progressive_rgb"])
+  matches(
+    [
+      "progressive420", "progressive444", "progressive_gray", "progressive_restart",
+      "progressive_rgb"
+    ]
+  )
   assert(infoOf(sample("progressive420")).progressive)
   assert(not infoOf(sample("s420")).progressive)
 
 @test("images of one pixel, of whole blocks, one pixel thin, and one past a block decode")
 sizes()
-  for size in ["1x1", "8x8", "16x16", "17x1", "9x33"] do matches([s"size$size", s"progressive$size"])
+  for size in [
+    "1x1",
+    "8x8",
+    "16x16",
+    "17x1",
+    "9x33",
+  ] do matches([s"size$size", s"progressive$size"])
   // The other decoder smooths no colour difference of one or two samples across; this one does.
   matches(["size1x17", "progressive1x17"], 20)
 

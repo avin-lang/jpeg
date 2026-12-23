@@ -29,7 +29,7 @@ private flatBlock(dc: int, plane: Array[byte], at: int, stride: int)
 
 // Writes into `plane` from `at`, a row every `stride` bytes, the 8 by 8 samples of the coefficients in
 // `block`, which it leaves changed. The arithmetic wraps: coefficients no encoder writes make samples
-// that mean nothing, never a trap.
+// that mean nothing, never a trap, and an index is still checked against its array.
 private transformBlock(block: Array[int], plane: Array[byte], at: int, stride: int)
   // Down the columns, leaving the results times 4.
   for x in 0..<8
@@ -100,12 +100,12 @@ private transformBlock(block: Array[int], plane: Array[byte], at: int, stride: i
     val o1 = c5 *% C2053 -% z2 +% z4
     val o2 = c3 *% C3072 -% z2 +% z3
     val o3 = c1 *% C1501 -% z1 +% z4
-    val to = at + y * stride
+    val to = at +% y *% stride
     plane(to) = clamped((s0 +% o3) >> 18)
-    plane(to + 7) = clamped((s0 -% o3) >> 18)
-    plane(to + 1) = clamped((s1 +% o2) >> 18)
-    plane(to + 6) = clamped((s1 -% o2) >> 18)
-    plane(to + 2) = clamped((s2 +% o1) >> 18)
-    plane(to + 5) = clamped((s2 -% o1) >> 18)
-    plane(to + 3) = clamped((s3 +% o0) >> 18)
-    plane(to + 4) = clamped((s3 -% o0) >> 18)
+    plane(to +% 7) = clamped((s0 -% o3) >> 18)
+    plane(to +% 1) = clamped((s1 +% o2) >> 18)
+    plane(to +% 6) = clamped((s1 -% o2) >> 18)
+    plane(to +% 2) = clamped((s2 +% o1) >> 18)
+    plane(to +% 5) = clamped((s2 -% o1) >> 18)
+    plane(to +% 3) = clamped((s3 +% o0) >> 18)
+    plane(to +% 4) = clamped((s3 -% o0) >> 18)

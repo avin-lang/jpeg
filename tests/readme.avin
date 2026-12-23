@@ -1,0 +1,30 @@
+module tests
+
+// The README's examples and claims, on a sample.
+import dev.avinlang.jpeg
+import dev.avinlang.jpeg.{DecodeOptions, PixelFormat}
+
+@test(
+  "the README's decoding example reads the size and a pixel, and its options the layout of cairo"
+)
+readmeDecode()
+  val bytes = sample("s420")
+  jpeg.decode(bytes) match
+    Ok(image) ->
+      assertEq(s"${image.width} by ${image.height}", "35 by 27")
+      assertEq(
+        image.pixel(0, 0),
+        (int(image.pixels(0)), int(image.pixels(1)), int(image.pixels(2))),
+      )
+    Err(e) -> fail(s"$e")
+  val upright = jpeg.decode(bytes, DecodeOptions(PixelFormat.Bgra, applyOrientation = true)).ok.get
+  assertEq(upright.stride, 4 * upright.width)
+
+@test("the README's error for an image cut short inside its scan")
+readmeError()
+  val bytes = sample("quality100")
+  assert(bytes.length > 1000)
+  assertEq(
+    s"${jpeg.decode(bytes.slice(0, 1000)).err.get}",
+    "the image ends inside a scan at byte 1000",
+  )

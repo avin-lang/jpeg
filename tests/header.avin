@@ -1,0 +1,169 @@
+module tests
+
+// The header read without decoding, density and orientation, and what the options do to the pixels.
+import avin.fs
+import dev.avinlang.jpeg
+
+import dev.avinlang.jpeg.{
+  ColorSpace, DecodeOptions, Density, DensityUnit, ErrorKind, Image, Info, PixelFormat
+}
+
+u16(value: int, little: bool) -> Vector[int] =
+  if little then [value & 0xff, value >> 8] else [value >> 8, value & 0xff]
+
+u32(value: int, little: bool) -> Vector[int] =
+  if little then u16(value & 0xffff, true) ++ u16(value >> 16, true)
+  else u16(value >> 16, false) ++ u16(value & 0xffff, false)
+
+// An Exif segment with the orientation, density and density unit given.
+exif(
+    orientation: int,
+    across: int = 300,
+    down: int = 150,
+    per: int = 2,
+    little: bool = false,
+) -> Array[byte]
+  short(tag: int, value: int) -> Vector[int] =
+    u16(tag, little) ++ u16(3, little) ++ u32(1, little) ++ u16(value, little) ++ [0, 0]
+
+  ratio(
+      tag: int,
+      at: int,
+  ) -> Vector[int] = u16(tag, little) ++ u16(5, little) ++ u32(1, little) ++ u32(at, little)
+
+  // The directory is at 8 and takes 2 + 4 * 12 + 4 bytes, so the ratios are at 62 and 70.
+  val data = Buffer[int]()
+  data.addAll([0x45, 0x78, 0x69, 0x66, 0, 0])
+  data.addAll(if little then [0x49, 0x49] else [0x4d, 0x4d])
+  data.addAll(u16(42, little) ++ u32(8, little) ++ u16(4, little))
+  data.addAll(
+    short(0x112, orientation) ++ ratio(0x11a, 62) ++ ratio(0x11b, 70) ++ short(0x128, per)
+  )
+  data.addAll(
+    u32(0, little) ++ u32(across, little) ++ u32(1, little) ++ u32(
+      down * 2,
+      little,
+    ) ++ u32(2, little)
+  )
+  segment(0xe1, data.toVector)
+
+// A JFIF segment with the unit and densities given.
+jfif(per: int, x: int, y: int) -> Array[byte] =
+  segment(0xe0, [0x4a, 0x46, 0x49, 0x46, 0, 1, 1, per] ++ u16(x, false) ++ u16(y, false) ++ [0, 0])
+
+@test("the header gives the size, components and colour space")
+basics()
+  val info = infoOf(sample("s420"))
+  assertEq((info.width, info.height, info.components), (35, 27, 3))
+  assertEq(info.colorSpace, ColorSpace.YCbCr)
+  assertEq(info.orientation, 1)
+  assertEq((info.uprightWidth, info.uprightHeight), (35, 27))
+
+@test("the header is read from the bytes up to the first scan's data alone, and from none fewer")
+headerAlone()
+  for name in ["s420", "progressive420", "gray", "cmyk"]
+    val bytes = sample(name)
+    val (_, _, end) = segmentsOf(bytes).last
+    assertEq(jpeg.readInfo(bytes.slice(0, end)).ok, Some(infoOf(bytes)))
+    for n in 0..<end
+      val e = jpeg.readInfo(bytes.slice(0, n)).err.get
+      assertEq(e.kind, ErrorKind.Truncated)
+
+@test("JFIF gives a density per inch, per centimetre, or of a pixel's shape alone")
+jfifDensities()
+  val base = without(sample("s444"), 0xe0)
+  density(per: int, x: int, y: int) -> Option[Density] = infoOf(
+    inserted(base, 2, jfif(per, x, y))
+  ).density
+  assertEq(density(1, 300, 150), Some(Density(300.0, 150.0, DensityUnit.Inch)))
+  assertEq(density(1, 300, 150).get.dotsPerInch, Some((300.0, 150.0)))
+  assertEq(density(2, 100, 50).get.dotsPerInch, Some((254.0, 127.0)))
+  assertEq(density(0, 2, 1), Some(Density(2.0, 1.0, DensityUnit.Aspect)))
+  assertEq(density(0, 2, 1).get.dotsPerInch, None)
+  assertEq(density(1, 0, 72), None)
+  assertEq(density(7, 72, 72), None)
+  assertEq(infoOf(base).density, None)
+
+@test("Exif gives the density where JFIF gives none with a unit, in either byte order")
+exifDensities()
+  val base = without(sample("s444"), 0xe0)
+  for little in [false, true]
+    val info = infoOf(inserted(base, 2, exif(6, little = little)))
+    assertEq(info.orientation, 6)
+    assertEq(info.density, Some(Density(300.0, 150.0, DensityUnit.Inch)))
+  assertEq(infoOf(inserted(base, 2, exif(1, per = 3))).density.get.per, DensityUnit.Centimetre)
+  assertEq(infoOf(inserted(base, 2, exif(1, per = 9))).density, None)
+  assertEq(infoOf(inserted(base, 2, exif(1, across = 0))).density, None)
+  val both = joined([jfif(1, 72, 72), exif(1)])
+  assertEq(infoOf(inserted(base, 2, both)).density, Some(Density(72.0, 72.0, DensityUnit.Inch)))
+  val shape = joined([jfif(0, 1, 1), exif(1)])
+  assertEq(infoOf(inserted(base, 2, shape)).density, Some(Density(300.0, 150.0, DensityUnit.Inch)))
+
+@test("an orientation Exif does not have counts as 1, and broken Exif data never refuses the image")
+brokenExif()
+  val base = sample("s444")
+  assertEq(infoOf(inserted(base, 2, exif(0))).orientation, 1)
+  assertEq(infoOf(inserted(base, 2, exif(9))).orientation, 1)
+  val whole = exif(6)
+  // Every shorter segment, and every byte of the segment's data made 0xFF.
+  for n in 0..(whole.length - 4)
+    val part = segment(0xe1, whole.slice(4, 4 + n).map(b -> int(b)).toVector)
+    assert(jpeg.readInfo(inserted(base, 2, part)).isOk)
+  for i in 4..<whole.length do assert(
+    jpeg.readInfo(inserted(base, 2, changed(whole, i, 0xff))).isOk
+  )
+
+// Where Exif's orientation puts the stored pixel (`x`, `y`) of an image of `w` by `h`.
+turned(orientation: int, x: int, y: int, w: int, h: int) -> (int, int) = orientation match
+  1 -> (x, y)
+  2 -> (w - 1 - x, y)
+  3 -> (w - 1 - x, h - 1 - y)
+  4 -> (x, h - 1 - y)
+  5 -> (y, x)
+  6 -> (h - 1 - y, x)
+  7 -> (h - 1 - y, w - 1 - x)
+  _ -> (y, w - 1 - x)
+
+@test("each orientation is applied where that is asked for, in every pixel format and alignment")
+orientations()
+  val base = sample("s420")
+  val plain = decoded(base)
+  for orientation in 1..8
+    val bytes = inserted(base, 2, exif(orientation))
+    assertEq(decoded(bytes).pixels, plain.pixels)
+    for format in [PixelFormat.Rgb, PixelFormat.Rgba, PixelFormat.Bgra]
+      for alignment in [1, 4, 64]
+        val image = decoded(bytes, DecodeOptions(format, alignment, applyOrientation = true))
+        val info = image.info
+        assertEq((image.width, image.height), if orientation >= 5 then (27, 35) else (35, 27))
+        assertEq((image.width, image.height), (info.uprightWidth, info.uprightHeight))
+        assertEq((info.width, info.height), (35, 27))
+        for y in 0..<27
+          for x in 0..<35
+            val (toX, toY) = turned(orientation, x, y, 35, 27)
+            assertEq(image.pixel(toX, toY), plain.pixel(x, y))
+
+@test("a row is as long as its pixels, rounded up to the alignment")
+strides()
+  val bytes = sample("s420")
+  stride(format: PixelFormat, alignment: int) -> int
+    val image = decoded(bytes, DecodeOptions(format, alignment))
+    assertEq(image.pixels.length, image.stride * 27)
+    image.stride
+  assertEq(stride(PixelFormat.Rgb, 1), 105)
+  assertEq(stride(PixelFormat.Rgb, 4), 108)
+  assertEq(stride(PixelFormat.Rgb, 7), 105)
+  assertEq(stride(PixelFormat.Rgba, 1), 140)
+  assertEq(stride(PixelFormat.Bgra, 16), 144)
+
+@test("the pixel formats lay out red, green, blue and an alpha of 255 in their orders")
+formats()
+  for name in ["s420", "gray", "rgb", "cmyk", "ycck420"]
+    val bytes = sample(name)
+    val rgb = decoded(bytes)
+    val rgba = decoded(bytes, DecodeOptions(PixelFormat.Rgba))
+    val bgra = decoded(bytes, DecodeOptions(PixelFormat.Bgra))
+    for i in 0..<(rgb.width * rgb.height)
+      val (r, g, b) = (rgb.pixels(3 * i), rgb.pixels(3 * i + 1), rgb.pixels(3 * i + 2))
+      assertEq(rgba.pixels.slice(4 * i, 4 * i + 4), Array[byte](r, g, b, 255))
+      assertEq(bgra.pixels.slice(4 * i, 4 * i + 4), Array[byte](b, g, r, 255))

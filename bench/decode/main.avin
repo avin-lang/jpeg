@@ -1,0 +1,16 @@
+// Decoding speed: each file named is decoded ten times, and the fastest and the median time are
+// printed in milliseconds. Run it built with `-O2`: `avin run bench/decode -O2 -- photo.jpg`.
+import avin.{fs, time}
+import dev.avinlang.jpeg
+
+main(args: Vector[string])
+  for file in args
+    val data = fs.readBytes(file).ok.get
+    val times = Buffer[real]()
+    for _ in 0..<10
+      val start = time.monotonic()
+      val image = jpeg.decode(data).ok.get
+      times.addOne(real((time.monotonic() - start).micros) / 1000.0)
+      assert(image.pixels.length > 0)
+    val sorted = times.toVector.sorted
+    println(s"$file: best ${sorted(0)} ms, median ${sorted(5)} ms")

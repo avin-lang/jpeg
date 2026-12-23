@@ -23,7 +23,7 @@ private class HuffmanTable(
     val coefficients: Array[int],
     val limit: Array[int],
     val offset: Array[int],
-    val symbols: Array[int]
+    val symbols: Array[int],
 )
 
 // The table of the 16 counts of codes by length from `at` in `data` and the symbols after them, or
@@ -57,7 +57,9 @@ private huffmanTable(data: Array[byte], at: int, total: int) -> Option[HuffmanTa
     val category = entry & 15
     if entry != 0 and category != 0 and length + category <= LookupBits
       val rest = (bits >> (LookupBits - length - category)) & ((1 << category) - 1)
-      coefficients(bits) = (extended(rest, category) << 16) | ((entry & 0xf0) << 4) | (length + category)
+      coefficients(bits) = (
+        extended(rest, category) << 16
+      ) | ((entry & 0xf0) << 4) | (length + category)
   Some(HuffmanTable(lookup, coefficients, limit, offset, symbols))
 
 // Reads the bits of entropy-coded data from `position` in `data`, highest first, taking out the zero
@@ -147,18 +149,29 @@ private class BitReader(private val data: Array[byte], private var position: int
     val whole = table.coefficients
     var last = 0
     var k = 1
+    // The reader's own state, kept at hand while coefficients come whole from the table.
+    var held = bits
+    var n = count
     while k < 64
-      if count < 32 then fill()
-      val entry = whole(int.wrap(bits >>> long(count - LookupBits)) & ((1 << LookupBits) - 1))
+      if n < 32
+        count = n
+        fill()
+        held = bits
+        n = count
+      val entry = whole(int.wrap(held >>> long(n -% LookupBits)) & ((1 << LookupBits) - 1))
       if entry != 0
-        count -= entry & 0xff
-        k += (entry >> 8) & 15
-        if k > 63 then return -1
-        block(order(k)) = (entry >> 16) * steps(k)
+        n = n -% (entry & 0xff)
+        k = k +% ((entry >> 8) & 15)
+        if k > 63
+          count = n
+          return -1
+        block(order(k)) = (entry >> 16) *% steps(k)
         last = k
-        k += 1
+        k = k +% 1
       else
+        count = n
         val code = symbol(table)
+        n = count
         if code < 0 then return -1
         val category = code & 15
         val zeros = code >> 4
@@ -169,6 +182,9 @@ private class BitReader(private val data: Array[byte], private var position: int
           k += zeros
           if k > 63 then return -1
           block(order(k)) = takeValue(category) * steps(k)
+          held = bits
+          n = count
           last = k
           k += 1
+    count = n
     if k > 64 then -1 else last

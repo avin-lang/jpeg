@@ -1,0 +1,101 @@
+module tests
+
+// Makes images by hand, and changes the segments of samples, for the forms no encoder writes.
+
+joined(parts: Vector[Array[byte]]) -> Array[byte]
+  val out = Buffer[byte]()
+  for part in parts do out.addAll(part)
+  out.toArray()
+
+bytesOf(values: Vector[int]) -> Array[byte] = values.map(v -> byte(v)).toArray()
+
+// A segment: its marker, its length and its data.
+segment(marker: int, data: Vector[int]) -> Array[byte] =
+  bytesOf([0xff, marker, (data.length + 2) >> 8, (data.length + 2) & 0xff] ++ data)
+
+val soi: Array[byte] = [0xff, 0xd8]
+val eoi: Array[byte] = [0xff, 0xd9]
+
+// The segments of `bytes` up to the first scan's header, that one included: for each its marker and
+// where it lies from its 0xFF up to the next one.
+segmentsOf(bytes: Array[byte]) -> Vector[(int, int, int)]
+  val out = Buffer[(int, int, int)]()
+  var at = 2
+  loop
+    val marker = int(bytes(at + 1))
+    val until = at + 2 + (int(bytes(at + 2)) << 8 | int(bytes(at + 3)))
+    out.addOne((marker, at, until))
+    if marker == 0xda then return out.toVector
+    at = until
+
+// Where the first segment with `marker` begins in `bytes`.
+placeOf(bytes: Array[byte], marker: int) -> int
+  for (m, from, _) in segmentsOf(bytes)
+    if m == marker then return from
+  fail(s"no segment ${marker.toRadix(16)}")
+
+// `bytes` with the one at `at` made `value`.
+changed(bytes: Array[byte], at: int, value: int) -> Array[byte]
+  val out = bytes.copy()
+  out(at) = byte(value)
+  out
+
+// `bytes` with `more` put in at `at`.
+inserted(bytes: Array[byte], at: int, more: Array[byte]) -> Array[byte] =
+  joined([bytes.slice(0, at), more, bytes.slice(at, bytes.length)])
+
+// `bytes` without its segments of `marker` before the first scan.
+without(bytes: Array[byte], marker: int) -> Array[byte]
+  val parts = Buffer[Array[byte]](bytes.slice(0, 2))
+  var end = 2
+  for (m, from, until) in segmentsOf(bytes)
+    if m != marker then parts.addOne(bytes.slice(from, until))
+    end = until
+  parts.addOne(bytes.slice(end, bytes.length))
+  joined(parts.toVector)
+
+// A DQT segment of one table of every step 8, so a DC value counts whole levels of brightness.
+val flatSteps: Array[byte] = segment(0xdb, [0] ++ Vector.fill(64, 8))
+
+// A DC table of the categories 0 to 7, each coded by its own three bits but the last, whose code is
+// `1110`; and an AC table whose only code, `0`, ends the block.
+val flatTables: Array[byte] = joined(
+  [
+    segment(0xc4, [0x00, 0, 0, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7]),
+    segment(0xc4, [0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+  ]
+)
+
+// The bits of a block of one brightness by `flatTables`, `difference` from the block before it.
+flatBits(difference: int) -> string
+  val size = 32 - difference.abs.leadingZeros
+  val category = if size == 7 then "1110" else size.toRadix(2).padStart(3, '0')
+  val value = if difference >= 0 then difference else difference + (1 << size) - 1
+  category + (if size == 0 then "" else value.toRadix(2).padStart(size, '0')) + "0"
+
+// The entropy-coded bytes of `bits`, filled up with ones, a zero stuffed after each 0xFF.
+packed(bits: string) -> Array[byte]
+  val out = Buffer[byte]()
+  var held = 0
+  var count = 0
+  for c in (bits + "1111111").chars
+    held = held << 1 | (if c == '1' then 1 else 0)
+    count += 1
+    if count == 8
+      out.addOne(byte(held))
+      if held == 0xff then out.addOne(0)
+      held = 0
+      count = 0
+  out.toArray()
+
+// A frame header of `kind` with components numbered from 1, each of the sampling factors given.
+frameOf(kind: int, width: int, height: int, factors: Vector[int]) -> Array[byte]
+  val size = [height >> 8, height & 0xff, width >> 8, width & 0xff]
+  val components = factors.zipWithIndex.flatMap((f, i) -> [i + 1, f, 0])
+  segment(kind, [8] ++ size ++ [factors.length] ++ components)
+
+// A scan header of `count` components from the first, of the band and bits given.
+scanOf(count: int, first: int = 0, last: int = 63, bits: int = 0) -> Array[byte] = segment(
+  0xda,
+  [count] ++ (1..count).toVector.flatMap(i -> [i, 0]) ++ [first, last, bits],
+)

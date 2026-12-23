@@ -88,7 +88,14 @@ data DecodeOptions(
 // A decoded image: `height` rows of `width` pixels from the top, each row beginning `stride` bytes
 // after the one before it. `width` and `height` are those of the pixels, so where the orientation was
 // applied they are the upright ones. `info` is the header's account of the image as it was stored.
-data Image(width: int, height: int, stride: int, format: PixelFormat, pixels: Array[byte], info: Info)
+data Image(
+    width: int,
+    height: int,
+    stride: int,
+    format: PixelFormat,
+    pixels: Array[byte],
+    info: Info,
+)
 
 impl Image
   // The red, green and blue of the pixel `x` from the left and `y` from the top.
@@ -96,5 +103,6 @@ impl Image
     require 0 <= x < width and 0 <= y < height, s"pixel ($x, $y) is outside an image of $width by $height"
     val at = y * stride + x * format.bytesPerPixel
     val first = int(pixels(at))
+    val green = int(pixels(at + 1))
     val last = int(pixels(at + 2))
-    if format is PixelFormat.Bgra then (last, int(pixels(at + 1)), first) else (first, int(pixels(at + 1)), last)
+    if format is PixelFormat.Bgra then (last, green, first) else (first, green, last)

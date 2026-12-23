@@ -1,0 +1,338 @@
+module tests
+
+// Broken images: each kind of fault is an error that says what is wrong, and no bytes at all make the
+// decoder trap, hang or allocate more than the options allow.
+import avin.random.Random
+import dev.avinlang.jpeg
+import dev.avinlang.jpeg.{DecodeOptions, ErrorKind, JpegError, PixelFormat}
+
+// Checks that decoding `bytes` fails with the kind and message given.
+refused(bytes: Array[byte], kind: ErrorKind, message: string)
+  val e = failure(bytes)
+  assertEq((e.kind, e.message), (kind, message))
+
+corruptAs(bytes: Array[byte], message: string) = refused(bytes, ErrorKind.Corrupt, message)
+
+// The grey image of one block with the parts between its start and its end.
+imageOf(parts: Vector[Array[byte]]) -> Array[byte] = joined([soi] ++ parts ++ [eoi])
+
+val block: Array[byte] = packed(flatBits(0))
+val frame: Array[byte] = frameOf(0xc0, 8, 8, [0x11])
+
+@test("bytes that do not begin with SOI are no JPEG image")
+notJpeg()
+  refused([0x89, 0x50, 0x4e, 0x47], ErrorKind.NotJpeg, "this is not a JPEG image")
+  refused([0x00], ErrorKind.NotJpeg, "this is not a JPEG image")
+  refused([0xff, 0xd9], ErrorKind.NotJpeg, "this is not a JPEG image")
+  refused([], ErrorKind.Truncated, "the image ends before its SOI marker")
+  refused([0xff], ErrorKind.Truncated, "the image ends before its SOI marker")
+
+@test("an error displays its message and place")
+errorText() = assertEq(
+  s"${failure([0xff, 0xd8])}",
+  "the image ends before its EOI marker at byte 2",
+)
+
+@test("every sample cut short anywhere is truncated")
+everyPrefix()
+  for name in [
+    "s420",
+    "gray",
+    "restart_blocks",
+    "separate_scans",
+    "progressive420",
+    "progressive_restart",
+    "ycck420",
+    "size1x1",
+  ]
+    val bytes = sample(name)
+    for n in 0..<bytes.length
+      val e = failure(bytes.slice(0, n))
+      assertEq((n, e.kind), (n, ErrorKind.Truncated))
+      assert(e.offset <= n)
+
+@test("a fault in the order or shape of segments is named")
+segmentFaults()
+  corruptAs(imageOf([]), "the image has no scan")
+  corruptAs(
+    imageOf([flatSteps, flatTables, scanOf(1), block]),
+    "a scan comes before the frame header",
+  )
+  corruptAs(imageOf([frame, frame]), "the image has a second frame header")
+  corruptAs(imageOf([soi]), "the marker SOI is out of place")
+  corruptAs(imageOf([[0xff, 0xd3]]), "the marker RST3 is out of place")
+  corruptAs(imageOf([[0x12]]), "expected a marker, found the byte 0x12")
+  corruptAs(imageOf([[0xff, 0x00]]), "expected a marker, found a stuffed zero")
+  corruptAs(imageOf([[0xff, 0xfe, 0, 1]]), "a COM segment has the impossible length 1")
+  corruptAs(imageOf([segment(0xdd, [1])]), "a DRI segment is not 4 bytes long")
+  corruptAs(imageOf([segment(0xdc, [0, 1])]), "a DNL segment gives another height than the frame")
+  corruptAs(imageOf([segment(0xdc, [0])]), "a DNL segment is not 4 bytes long")
+
+@test("a fault in a frame header is named")
+frameFaults()
+  corruptAs(imageOf([segment(0xc0, [8, 0, 8])]), "the frame header is too short")
+  corruptAs(
+    imageOf([segment(0xc0, [9, 0, 8, 0, 8, 1, 1, 0x11, 0])]),
+    "the frame header gives samples of 9 bits",
+  )
+  corruptAs(
+    imageOf([segment(0xc0, [8, 0, 8, 0, 8, 3, 1, 0x11, 0])]),
+    "the frame header's length does not fit its 3 components",
+  )
+  corruptAs(
+    imageOf([segment(0xc0, [8, 0, 8, 0, 8, 0])]),
+    "the frame header's length does not fit its 0 components",
+  )
+  corruptAs(imageOf([frameOf(0xc0, 0, 8, [0x11])]), "the image is 0 pixels wide and 8 high")
+  corruptAs(imageOf([frameOf(0xc0, 8, 8, [0x01])]), "a component is sampled 0 by 1 times")
+  corruptAs(imageOf([frameOf(0xc0, 8, 8, [0x15])]), "a component is sampled 1 by 5 times")
+  corruptAs(
+    imageOf([segment(0xc0, [8, 0, 8, 0, 8, 1, 1, 0x11, 4])]),
+    "a component names a quantization table there is not",
+  )
+  corruptAs(
+    imageOf([segment(0xc0, [8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0, 1, 0x11, 0])]),
+    "two components have one number",
+  )
+  refused(
+    imageOf([frameOf(0xc0, 8, 8, [0x11, 0x11])]),
+    ErrorKind.Unsupported,
+    "an image of 2 components is not supported",
+  )
+  refused(
+    imageOf([frameOf(0xc5, 8, 8, [0x11])]),
+    ErrorKind.Unsupported,
+    "hierarchical JPEG is not supported",
+  )
+  refused(
+    imageOf([segment(0xcc, [0, 0])]),
+    ErrorKind.Unsupported,
+    "arithmetic coding is not supported",
+  )
+
+@test("a fault in a table is named")
+tableFaults()
+  corruptAs(imageOf([segment(0xdb, [4])]), "a DQT segment names a table there is not")
+  corruptAs(imageOf([segment(0xdb, [0x20])]), "a DQT segment names a table there is not")
+  corruptAs(imageOf([segment(0xdb, [0, 1, 2])]), "a DQT segment ends inside a table")
+  corruptAs(
+    imageOf([segment(0xdb, [0] ++ Vector.fill(63, 1) ++ [0])]),
+    "a quantization table has a step of 0",
+  )
+  corruptAs(imageOf([segment(0xc4, [0x04])]), "a DHT segment names a table there is not")
+  corruptAs(imageOf([segment(0xc4, [0x00, 1])]), "a DHT segment ends inside a table")
+  corruptAs(
+    imageOf([segment(0xc4, [0x00, 2] ++ Vector.fill(15, 0) ++ [1])]),
+    "a DHT segment ends inside a table",
+  )
+  corruptAs(
+    imageOf([segment(0xc4, [0x00] ++ Vector.fill(16, 255))]),
+    "a Huffman table has 4080 codes, more than 256",
+  )
+  corruptAs(
+    imageOf([segment(0xc4, [0x00, 3] ++ Vector.fill(15, 0) ++ [1, 2, 3])]),
+    "a Huffman table has more codes of a length than there are",
+  )
+
+@test("a fault in a scan header is named")
+scanFaults()
+  scan(header: Array[byte]) -> Array[byte] = imageOf([flatSteps, flatTables, frame, header, block])
+  corruptAs(scan(segment(0xda, [])), "a scan header's length does not fit its 0 components")
+  corruptAs(
+    scan(segment(0xda, [1, 1, 0, 0, 63])),
+    "a scan header's length does not fit its 1 components",
+  )
+  corruptAs(
+    scan(segment(0xda, [1, 9, 0, 0, 63, 0])),
+    "a scan names the component 9, which the frame does not have",
+  )
+  corruptAs(
+    scan(segment(0xda, [2, 1, 0, 1, 0, 0, 63, 0])),
+    "a scan's components are not in the frame's order",
+  )
+  corruptAs(
+    scan(segment(0xda, [1, 1, 0x40, 0, 63, 0])),
+    "a scan names a Huffman table there is not",
+  )
+  corruptAs(
+    scan(segment(0xda, [1, 1, 0x10, 0, 63, 0])),
+    "a scan names a DC Huffman table that is not defined",
+  )
+  corruptAs(
+    scan(segment(0xda, [1, 1, 0x01, 0, 63, 0])),
+    "a scan names an AC Huffman table that is not defined",
+  )
+  corruptAs(
+    imageOf([flatTables, frame, scanOf(1), block]),
+    "the component 1 has no quantization table",
+  )
+  corruptAs(
+    imageOf([flatSteps, flatTables, frameOf(0xc0, 8, 8, [0x41, 0x41, 0x41]), scanOf(3), block]),
+    "a scan has 12 blocks to a unit, more than 10",
+  )
+  corruptAs(
+    imageOf([flatSteps, flatTables, frame, scanOf(1), block, scanOf(1), block]),
+    "two scans code the component 1",
+  )
+  corruptAs(
+    imageOf([flatSteps, flatTables, frameOf(0xc0, 8, 8, [0x11, 0x11, 0x11]), scanOf(1), block]),
+    "the image ends with no scan of the component 2",
+  )
+
+@test("progressive scans out of their order are refused")
+progressionFaults()
+  scans(headers: Vector[Array[byte]]) -> Array[byte] =
+    imageOf(
+      [
+        flatSteps,
+        flatTables,
+        frameOf(0xc2, 8, 8, [0x11]),
+      ] ++ headers.flatMap(h -> [h, packed("000")])
+    )
+  corruptAs(
+    scans([scanOf(1, 1, 63)]),
+    "a scan codes AC coefficients of the component 1 before its DC",
+  )
+  corruptAs(scans([scanOf(1, 0, 63)]), "a scan codes the impossible band 0 to 63, bits 0 to 0")
+  corruptAs(scans([scanOf(1, 5, 4)]), "a scan codes the impossible band 5 to 4, bits 0 to 0")
+  corruptAs(scans([scanOf(1, 0, 0, 0x31)]), "a scan codes the impossible band 0 to 0, bits 3 to 1")
+  corruptAs(scans([scanOf(1, 0, 0, 0x0e)]), "a scan codes the impossible band 0 to 0, bits 0 to 14")
+  corruptAs(
+    scans([scanOf(1, 0, 0, 0x10)]),
+    "a scan codes bits of the component 1 out of their order",
+  )
+  corruptAs(scans([scanOf(1, 0, 0), scanOf(1, 0, 0)]), "two scans code the component 1")
+  corruptAs(
+    scans([scanOf(1, 0, 0), scanOf(1, 1, 5), scanOf(1, 5, 9)]),
+    "a scan codes bits of the component 1 out of their order",
+  )
+  corruptAs(
+    imageOf(
+      [
+        flatSteps,
+        flatTables,
+        frameOf(0xc2, 8, 8, [0x11, 0x11, 0x11]),
+        scanOf(3, 0, 0),
+        packed("000000000"),
+        scanOf(3, 1, 63),
+        block,
+      ]
+    ),
+    "a scan of AC coefficients has several components",
+  )
+
+@test("a fault in a scan's data is named")
+dataFaults()
+  scan(data: Array[byte]) -> Array[byte] = imageOf([flatSteps, flatTables, frame, scanOf(1), data])
+  // Sixteen ones begin no code of either table.
+  corruptAs(scan([0xff, 0x00, 0xff, 0x00]), "the scan's data is not a block")
+  corruptAs(scan([]), "the scan ends too early, at the marker EOI")
+  val restarts = sample("restart_blocks")
+  val first = (0..<restarts.length - 1).find(
+    i -> restarts(i) == 0xff and restarts(i + 1) == 0xd0
+  ).get
+  corruptAs(
+    changed(restarts, first + 1, 0xd1),
+    "the scan does not have the marker RST0 where it is due",
+  )
+  corruptAs(
+    changed(restarts, first + 1, 0xd9),
+    "the scan does not have the marker RST0 where it is due",
+  )
+  // An AC table whose one code runs 15 zeros and a value, five times, past the block's end.
+  val runs = segment(0xc4, [0x10, 1] ++ Vector.fill(15, 0) ++ [0xf1])
+  corruptAs(
+    imageOf([flatSteps, flatTables, runs, frame, scanOf(1), packed("000" + "00000000000000")]),
+    "the scan's data is not a block",
+  )
+
+@test("the greatest coefficients and steps make samples, never a trap")
+extremes()
+  // A DC table of the category 15 alone and an AC table of the value category 15 alone.
+  val tables = joined(
+    [
+      segment(0xc4, [0x00, 1] ++ Vector.fill(15, 0) ++ [15]),
+      segment(0xc4, [0x10, 1] ++ Vector.fill(15, 0) ++ [0x0f]),
+    ]
+  )
+  val steps = segment(0xdb, [0x10] ++ Vector.fill(128, 0xff))
+  for bit in ["0", "1"]
+    val coefficient = "0" + bit.repeat(15)
+    val data = packed(coefficient.repeat(64 * 4))
+    assertEq(
+      decoded(imageOf([steps, tables, frameOf(0xc1, 32, 8, [0x11]), scanOf(1), data])).width,
+      32,
+    )
+
+@test("an image larger than allowed is refused by its header, however short the file")
+sizeLimits()
+  val huge = imageOf([flatSteps, flatTables, frameOf(0xc0, 65535, 65535, [0x11]), scanOf(1), block])
+  val e = failure(huge)
+  assertEq(e.kind, ErrorKind.TooLarge)
+  assertEq(e.message, "the image is 65535 by 65535 pixels, more than the 100000000 pixels allowed")
+  assertEq(failure(huge, DecodeOptions(maxPixels = long.MaxValue)).kind, ErrorKind.Truncated)
+  val bytes = sample("s420")
+  assertEq(failure(bytes, DecodeOptions(maxPixels = 944)).kind, ErrorKind.TooLarge)
+  assertEq(decoded(bytes, DecodeOptions(maxPixels = 945)).width, 35)
+  // A size within the limit whose blocks the file cannot hold.
+  val claimed = imageOf(
+    [flatSteps, flatTables, frameOf(0xc0, 9000, 9000, [0x11]), scanOf(1), block]
+  )
+  refused(claimed, ErrorKind.Truncated, "the image is too short for its size")
+  assertEq(
+    failure(bytes, DecodeOptions(rowAlignment = int.MaxValue)).message,
+    "the image is 35 by 27 pixels, more than an array of bytes can hold",
+  )
+
+@test("an image of more scans than allowed is refused")
+scanLimit()
+  val bytes = sample("progressive420")
+  val e = failure(bytes, DecodeOptions(maxScans = 3))
+  assertEq((e.kind, e.message), (ErrorKind.TooLarge, "the image has more than the 3 scans allowed"))
+  assert(jpeg.decode(bytes, DecodeOptions(maxScans = 10)).isOk)
+
+// The samples the changed images are made from.
+val seeds: Vector[string] = [
+  "s444", "s420", "s411", "gray", "rgb", "restart_blocks", "separate_scans", "optimized",
+  "progressive420", "progressive_gray", "progressive_restart", "ycck420", "cmyk", "size1x1",
+  "progressive9x33",
+]
+
+@test(
+  "samples with bytes changed, cut out, doubled and swapped between them decode or fail, never trap"
+)
+fuzz()
+  val random = Random(20261222)
+  val images = seeds.map(sample).toArray()
+  val formats = [PixelFormat.Rgb, PixelFormat.Rgba, PixelFormat.Bgra]
+  var whole = 0
+  var broken = 0
+  for round in 0..<20000
+    var bytes = images(random.nextInt(images.length)).copy()
+    for _ in 0..random.nextInt(4)
+      val at = random.nextInt(bytes.length)
+      val length = random.nextInt(24).min(bytes.length - at)
+      random.nextInt(8) match
+        0 -> bytes = joined([bytes.slice(0, at), bytes.slice(at + length, bytes.length)])
+        1 -> bytes = inserted(bytes, at, bytes.slice(at, at + length))
+        2 ->
+          val other = images(random.nextInt(images.length))
+          bytes = joined([bytes.slice(0, at), other.slice(at.min(other.length), other.length)])
+        3 -> bytes(at) = 0xff
+        4 -> bytes(at) = bytes(at) ^ byte(1 << random.nextInt(8))
+        _ -> bytes(at) = byte(random.nextInt(256))
+      if bytes.isEmpty then bytes = [0xff]
+    val options = DecodeOptions(
+      formats(round rem 3),
+      1 + round rem 5,
+      round.isEven,
+      maxPixels = 4000000,
+    )
+    jpeg.decode(bytes, options) match
+      Ok(image) ->
+        assertEq(image.pixels.length, image.stride * image.height)
+        whole += 1
+      Err(e) ->
+        assert(0 <= e.offset <= bytes.length, s"$e")
+        broken += 1
+  assert(whole > 1000 and broken > 1000, s"$whole decoded, $broken failed")

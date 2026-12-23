@@ -71,7 +71,14 @@ private data ScanComponent(index: int, dcTable: int, acTable: int)
 
 // A scan header: its components, the band of coefficients it codes, and the bits of them: from
 // `high`, 0 in a band's first scan, down to `low`.
-private data Scan(components: Vector[ScanComponent], first: int, last: int, high: int, low: int, offset: int)
+private data Scan(
+    components: Vector[ScanComponent],
+    first: int,
+    last: int,
+    high: int,
+    low: int,
+    offset: int,
+)
 
 // Reads the segments of an image: everything in it but the entropy-coded data. What the segments
 // define is kept here, as it stands where reading has come to.
@@ -110,9 +117,15 @@ private class SegmentReader(val data: Array[byte])
   // The next marker, past any 0xFF bytes filling up to it, leaving `position` after it.
   private marker() -> Result[int, JpegError]
     if position < data.length and data(position) != 0xff
-      return corrupt(s"expected a marker, found the byte 0x${int(data(position)).toRadix(16)}", position)
+      return corrupt(
+        s"expected a marker, found the byte 0x${int(data(position)).toRadix(16)}",
+        position,
+      )
     while position < data.length and data(position) == 0xff do position += 1
-    if position >= data.length then return truncated("the image ends before its EOI marker", data.length)
+    if position >= data.length then return truncated(
+      "the image ends before its EOI marker",
+      data.length,
+    )
     val m = int(data(position))
     if m == 0 then return corrupt("expected a marker, found a stuffed zero", position)
     position += 1
@@ -138,10 +151,16 @@ private class SegmentReader(val data: Array[byte])
       if position + 2 > data.length
         return truncated(s"the image ends inside a ${markerName(m)} segment", data.length)
       val length = u16(position)
-      if length < 2 then return corrupt(s"a ${markerName(m)} segment has the impossible length $length", at)
+      if length < 2 then return corrupt(
+        s"a ${markerName(m)} segment has the impossible length $length",
+        at,
+      )
       val from = position + 2
       val until = position + length
-      if until > data.length then return truncated(s"the image ends inside a ${markerName(m)} segment", data.length)
+      if until > data.length then return truncated(
+        s"the image ends inside a ${markerName(m)} segment",
+        data.length,
+      )
       position = until
       if m == StartOfScan
         return Ok(Some(scanHeader(from, until)?))
@@ -157,11 +176,14 @@ private class SegmentReader(val data: Array[byte])
       elif m == App1
         if hasTag(from, until, "Exif\u{0}\u{0}") then exif = readExif(data, from + 6, until)
       elif m == App14
-        if hasTag(from, until, "Adobe") and until - from >= 12 then adobeTransform = Some(int(data(from + 11)))
+        val isAdobe = hasTag(from, until, "Adobe") and until - from >= 12
+        if isAdobe then adobeTransform = Some(int(data(from + 11)))
 
   // Whether the segment's data begins with the ASCII characters of `tag`.
   private hasTag(from: int, until: int, tag: string) -> bool =
-    until - from >= tag.byteLength and (0..<tag.byteLength).forall(i -> data(from + i) == tag.byteAt(i))
+    until - from >= tag.byteLength and (0..<tag.byteLength).forall(
+      i -> data(from + i) == tag.byteAt(i)
+    )
 
   private jfif(from: int, until: int)
     if hasTag(from, until, "JFIF\u{0}")
@@ -185,7 +207,10 @@ private class SegmentReader(val data: Array[byte])
       val size = if wide == 1 then 128 else 64
       val start = at + 1
       if start + size > until then return corrupt("a DQT segment ends inside a table", at)
-      val table = Array.tabulate(64, i -> if wide == 1 then u16(start + 2 * i) else int(data(start + i)))
+      val table = Array.tabulate(
+        64,
+        i -> if wide == 1 then u16(start + 2 * i) else int(data(start + i)),
+      )
       if table.contains(0) then return corrupt("a quantization table has a step of 0", at)
       steps(index) = Some(table)
       at = start + size
@@ -204,7 +229,9 @@ private class SegmentReader(val data: Array[byte])
       if at + 17 + total > until then return corrupt("a DHT segment ends inside a table", at)
       huffmanTable(data, at + 1, total) match
         None -> return corrupt("a Huffman table has more codes of a length than there are", at)
-        Some(table) -> if kind == 0 then dcTables(index) = Some(table) else acTables(index) = Some(table)
+        Some(table) ->
+          val tables = if kind == 0 then dcTables else acTables
+          tables(index) = Some(table)
       at += 17 + total
     Ok(())
 
@@ -241,12 +268,8 @@ private class SegmentReader(val data: Array[byte])
     if size < 6 then return corrupt("the frame header is too short", at)
     val form = marker - 0xc0
     if form > 2
-      return unsupported(
-        if form > 8 then "arithmetic coding is not supported"
-        elif form == 3 then "lossless JPEG is not supported"
-        else "hierarchical JPEG is not supported",
-        at,
-      )
+      val name = if form > 8 then "arithmetic coding" elif form == 3 then "lossless JPEG" else "hierarchical JPEG"
+      return unsupported(s"$name is not supported", at)
     val precision = int(data(from))
     if precision != 8
       return if precision == 12 then unsupported("samples of 12 bits are not supported", at)
@@ -254,11 +277,17 @@ private class SegmentReader(val data: Array[byte])
     val declared = u16(from + 1)
     val height = if declared == 0 then linesAhead(until) else declared
     val width = u16(from + 3)
-    if width == 0 or height == 0 then return corrupt(s"the image is $width pixels wide and $height high", at)
+    if width == 0 or height == 0 then return corrupt(
+      s"the image is $width pixels wide and $height high",
+      at,
+    )
     val count = int(data(from + 5))
     if count == 0 or size != 6 + 3 * count
       return corrupt(s"the frame header's length does not fit its $count components", at)
-    if count == 2 or count > 4 then return unsupported(s"an image of $count components is not supported", at)
+    if count == 2 or count > 4 then return unsupported(
+      s"an image of $count components is not supported",
+      at,
+    )
     var maxHorizontal = 1
     var maxVertical = 1
     for i in 0..<count
@@ -270,7 +299,10 @@ private class SegmentReader(val data: Array[byte])
       if int(data(from + 8 + 3 * i)) > 3
         return corrupt("a component names a quantization table there is not", at)
       for j in 0..<i
-        if data(from + 6 + 3 * i) == data(from + 6 + 3 * j) then return corrupt("two components have one number", at)
+        if data(from + 6 + 3 * i) == data(from + 6 + 3 * j) then return corrupt(
+          "two components have one number",
+          at,
+        )
       maxHorizontal = maxHorizontal.max(horizontal)
       maxVertical = maxVertical.max(vertical)
     val unitsWide = ceilingDiv(width, 8 * maxHorizontal)
@@ -315,23 +347,36 @@ private class SegmentReader(val data: Array[byte])
       val id = int(data(from + 1 + 2 * i))
       val tables = int(data(from + 2 + 2 * i))
       val index = shape.components.indexWhere(c -> c.id == id)
-      if index < 0 then return corrupt(s"a scan names the component $id, which the frame does not have", at)
+      if index < 0 then return corrupt(
+        s"a scan names the component $id, which the frame does not have",
+        at,
+      )
       if i > 0 and index <= chosen(i - 1).index
         return corrupt("a scan's components are not in the frame's order", at)
       if (tables >> 4) > 3 or (tables & 15) > 3
         return corrupt("a scan names a Huffman table there is not", at)
       chosen.addOne(ScanComponent(index, tables >> 4, tables & 15))
       blocks += shape.components(index).horizontal * shape.components(index).vertical
-    if count > 1 and blocks > 10 then return corrupt(s"a scan has $blocks blocks to a unit, more than 10", at)
+    if count > 1 and blocks > 10 then return corrupt(
+      s"a scan has $blocks blocks to a unit, more than 10",
+      at,
+    )
     // A sequential scan always codes every coefficient whole, whatever its header says of the band.
     if not shape.progressive then return Ok(Scan(chosen.toVector, 0, 63, 0, 0, at))
     val first = int(data(until - 3))
     val last = int(data(until - 2))
     val high = int(data(until - 1)) >> 4
     val low = int(data(until - 1)) & 15
-    if last > 63 or first > last or (first == 0 and last != 0) or low > 13 or (high != 0 and high != low + 1)
+    if (last > 63
+        or first > last
+        or (first == 0 and last != 0)
+        or low > 13
+        or (high != 0 and high != low + 1))
       return corrupt(s"a scan codes the impossible band $first to $last, bits $high to $low", at)
-    if first > 0 and count > 1 then return corrupt("a scan of AC coefficients has several components", at)
+    if first > 0 and count > 1 then return corrupt(
+      "a scan of AC coefficients has several components",
+      at,
+    )
     Ok(Scan(chosen.toVector, first, last, high, low, at))
 
   // What the segments read so far say of the image whose frame is `shape`.
@@ -347,9 +392,9 @@ private class SegmentReader(val data: Array[byte])
     )
 
   // JFIF's density where it has a unit, then Exif's, then the pixel's shape from JFIF.
-  private density() -> Option[Density] =
-    if jfifDensity.exists(d -> d.per is not DensityUnit.Aspect) or exif.density.isEmpty then jfifDensity
-    else exif.density
+  private density() -> Option[Density]
+    val hasUnit = jfifDensity.exists(d -> d.per is not DensityUnit.Aspect)
+    if hasUnit or exif.density.isEmpty then jfifDensity else exif.density
 
   // Three components are YCbCr unless an Adobe segment, or without either segment the components'
   // numbers `R`, `G` and `B`, say they are RGB. Four are inks as they are unless an Adobe segment says

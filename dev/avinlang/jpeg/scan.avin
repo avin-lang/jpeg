@@ -2,9 +2,9 @@ module dev.avinlang.jpeg
 
 // Where each coefficient, in the zigzag order scans code them in, lies in a block of 8 rows of 8.
 private val ZigzagOrder: Array[int] = [
-  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
-  35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55,
-  62, 63
+  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+  13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52,
+  45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
 ]
 
 // A component being decoded: its samples, and in a progressive image the coefficients they will be
@@ -51,7 +51,7 @@ private class ScanDecoder(
     private val segments: SegmentReader,
     private val frame: Frame,
     private val planes: Vector[Plane],
-    private val scan: Scan
+    private val scan: Scan,
 )
   private val data = segments.data
   private val bits: BitReader = BitReader(data, segments.position)
@@ -83,7 +83,10 @@ private class ScanDecoder(
           Some(steps) -> plane.steps = steps
           None -> return corrupt(s"the component $id has no quantization table", scan.offset)
       if scan.first > 0 and not plane.isCoded
-        return corrupt(s"a scan codes AC coefficients of the component $id before its DC", scan.offset)
+        return corrupt(
+          s"a scan codes AC coefficients of the component $id before its DC",
+          scan.offset,
+        )
       val before = if scan.high == 0 then -1 else scan.high
       for k in scan.first..scan.last
         if plane.lowest(k) != before
@@ -134,7 +137,11 @@ private class ScanDecoder(
       val component = part.plane.component
       for v in 0..<component.vertical
         for h in 0..<component.horizontal
-          if not decodeBlock(part, across * component.horizontal + h, down * component.vertical + v) then return false
+          if not decodeBlock(
+            part,
+            across * component.horizontal + h,
+            down * component.vertical + v,
+          ) then return false
     true
 
   // The error for data that ended before the scan's last block did.
@@ -188,7 +195,9 @@ private class ScanDecoder(
   private dcValue(part: ScanPart) -> bool
     val category = bits.symbol(part.dcTable)
     if category < 0 or category > 15 then return false
-    if category > 0 then part.plane.predicted = int(i16.wrap(part.plane.predicted + bits.takeValue(category)))
+    if category > 0 then part.plane.predicted = int(
+      i16.wrap(part.plane.predicted + bits.takeValue(category))
+    )
     true
 
   // The number of blocks from this one on that an end-of-band code of `size` stands for.

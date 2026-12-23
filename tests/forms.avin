@@ -1,0 +1,173 @@
+module tests
+
+// Rare forms of the format, made by hand or by changing a sample.
+import dev.avinlang.jpeg
+import dev.avinlang.jpeg.{ColorSpace, ErrorKind}
+
+// A grey image of blocks of one brightness, each `differences` from the one before.
+flatGray(width: int, height: int, differences: Vector[int]) -> Array[byte] = joined(
+  [
+    soi,
+    flatSteps,
+    flatTables,
+    frameOf(0xc0, width, height, [0x11]),
+    scanOf(1),
+    packed(differences.map(flatBits).mkString("")),
+    eoi,
+  ]
+)
+
+gray(level: int) -> (int, int, int) = (level, level, level)
+
+@test("a block of one DC value is one brightness, coded as a difference from the block before")
+flatBlocks()
+  val image = decoded(flatGray(24, 8, [100, -120, 21]))
+  assertEq(image.pixel(0, 0), gray(228))
+  assertEq(image.pixel(15, 7), gray(108))
+  assertEq(image.pixel(16, 0), gray(129))
+
+@test("components sampled 3, 2 and 1 times across take the nearest sample")
+threeToTwo()
+  // One unit of three blocks of Y, two of Cb and one of Cr.
+  val bits = [0, 0, 0, 100, -100, 0].map(flatBits).mkString("")
+  val image = decoded(
+    joined(
+      [
+        soi,
+        flatSteps,
+        flatTables,
+        frameOf(0xc0, 24, 8, [0x31, 0x21, 0x11]),
+        scanOf(3),
+        packed(bits),
+        eoi,
+      ]
+    )
+  )
+  // Cb is 228 over the first half of the width and 128 over the rest.
+  assertEq(image.pixel(11, 0), (128, 94, 255))
+  assertEq(image.pixel(12, 0), gray(128))
+  assertEq(image.pixel(23, 7), gray(128))
+
+@test("an image of 1 pixel in a unit of 32 by 32 decodes")
+onePixelUnit()
+  val bits = Vector.fill(8, 0).map(flatBits).mkString("") + flatBits(0) + flatBits(0)
+  val image = decoded(
+    joined(
+      [
+        soi,
+        flatSteps,
+        flatTables,
+        frameOf(0xc0, 1, 1, [0x42, 0x11, 0x11]),
+        scanOf(3),
+        packed(bits),
+        eoi,
+      ]
+    )
+  )
+  assertEq(image.pixel(0, 0), gray(128))
+  assertEq(image.pixels.length, 3)
+
+@test("a height of 0 is taken from the DNL segment after the first scan")
+heightFromDnl()
+  val bits = packed([10, 0, 0].map(flatBits).mkString(""))
+  val lines = segment(0xdc, [0, 20])
+  val image = joined(
+    [soi, flatSteps, flatTables, frameOf(0xc0, 8, 0, [0x11]), scanOf(1), bits, lines, eoi]
+  )
+  assertEq((decoded(image).width, decoded(image).height), (8, 20))
+  assertEq(infoOf(image).height, 20)
+  val other = joined(
+    [
+      soi,
+      flatSteps,
+      flatTables,
+      frameOf(0xc0, 8, 20, [0x11]),
+      scanOf(1),
+      bits,
+      segment(0xdc, [0, 21]),
+      eoi,
+    ]
+  )
+  assertEq(failure(other).message, "a DNL segment gives another height than the frame")
+  val none = joined([soi, flatSteps, flatTables, frameOf(0xc0, 8, 0, [0x11]), scanOf(1), bits, eoi])
+  assertEq(failure(none).message, "the image is 8 pixels wide and 0 high")
+
+@test("an extended sequential image of 8 bits decodes as a baseline one does")
+extended()
+  val base = sample("s420")
+  val image = decoded(changed(base, placeOf(base, 0xc0) + 1, 0xc1))
+  assertEq(image.pixels, decoded(base).pixels)
+
+@test("quantization steps of 16 bits decode")
+wideSteps()
+  val wide = segment(0xdb, [0x10] ++ Vector.fill(64, [0, 8]).flatten)
+  val image = joined(
+    [
+      soi,
+      wide,
+      flatTables,
+      frameOf(0xc1, 8, 8, [0x11]),
+      scanOf(1),
+      packed(flatBits(50)),
+      eoi,
+    ]
+  )
+  assertEq(decoded(image).pixel(3, 3), gray(178))
+
+@test(
+  "comments, unknown APP segments, 0xFF bytes before a marker, and bytes after the end are passed over"
+)
+passedOver()
+  val base = sample("s422")
+  val expected = decoded(base).pixels
+  assertEq(decoded(inserted(base, 2, segment(0xfe, [1, 2, 3]))).pixels, expected)
+  assertEq(decoded(inserted(base, 2, segment(0xe5, []))).pixels, expected)
+  assertEq(decoded(inserted(base, placeOf(base, 0xc0), [0xff, 0xff, 0xff])).pixels, expected)
+  assertEq(decoded(joined([base, [1, 2, 3]])).pixels, expected)
+  // Bytes between the scan's last block and the marker after it.
+  assertEq(decoded(inserted(base, base.length - 2, [0, 0, 0x55])).pixels, expected)
+
+@test("a progressive image of a DC scan alone decodes, coarsely")
+unfinishedBands()
+  val image = joined(
+    [
+      soi,
+      flatSteps,
+      flatTables,
+      frameOf(0xc2, 16, 8, [0x11]),
+      scanOf(1, 0, 0),
+      packed("1011100001000"),
+      eoi,
+    ]
+  )
+  // The categories 5 and 0: a difference of 24, times 8 for the steps and by 8 for the transform.
+  assertEq(decoded(image).pixel(0, 0), gray(152))
+
+@test("three components without a JFIF or an Adobe segment are RGB where they are numbered R, G, B")
+numberedColors()
+  val rgb = sample("rgb")
+  val plain = without(rgb, 0xee)
+  assertEq(infoOf(plain).colorSpace, ColorSpace.Rgb)
+  assertEq(decoded(plain).pixels, decoded(rgb).pixels)
+  val ycc = without(sample("s444"), 0xe0)
+  assertEq(infoOf(ycc).colorSpace, ColorSpace.YCbCr)
+
+@test("four inks without an Adobe segment count ink, not what it leaves")
+plainInks()
+  val adobe = decoded(sample("cmyk"))
+  val plain = without(sample("cmyk"), 0xee)
+  assertEq(infoOf(plain).colorSpace, ColorSpace.Cmyk)
+  assert(decoded(plain).pixels != adobe.pixels)
+  // Four blocks of no difference: every ink at 128 of 255, so 127 of 255 is left, twice over.
+  val even = joined(
+    [
+      soi,
+      flatSteps,
+      flatTables,
+      frameOf(0xc0, 8, 8, [0x11, 0x11, 0x11, 0x11]),
+      scanOf(4),
+      packed(Vector.fill(4, flatBits(0)).mkString("")),
+      eoi,
+    ]
+  )
+  assertEq(decoded(even).pixel(0, 0), gray(63))
