@@ -41,6 +41,8 @@ import dev.avinlang.jpeg.{DecodeOptions, PixelFormat}
 val upright = jpeg.decode(bytes, DecodeOptions(PixelFormat.Bgra, applyOrientation = true))
 ```
 
+Images can be decoded on any thread, several at once.
+
 ## The header
 
 `jpeg.readInfo(bytes)` reads as far as the first scan's header and decodes nothing, so the start of a

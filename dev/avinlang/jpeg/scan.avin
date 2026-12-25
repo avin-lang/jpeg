@@ -1,7 +1,7 @@
 module dev.avinlang.jpeg
 
 // Where each coefficient, in the zigzag order scans code them in, lies in a block of 8 rows of 8.
-private val ZigzagOrder: Array[int] = [
+private val ZigzagOrder: Vector[int] = [
   0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
   13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52,
   45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
@@ -48,7 +48,7 @@ private class Plane(val component: Component, isProgressive: bool)
   // coded stays grey.
   finish()
     if coefficients.length > 0 and isCoded
-      val order = ZigzagOrder
+      val order = ZigzagOrder.toArray()
       val block = Array.fill(64, 0)
       for down in 0..<component.blocksHigh
         for across in 0..<component.blocksWide
@@ -81,7 +81,7 @@ private class ScanDecoder(
   private val data = segments.data
   private val bits: BitReader = BitReader(data, segments.position)
   private val block: Array[int] = Array.fill(64, 0)
-  private val order: Array[int] = ZigzagOrder
+  private val order: Array[int] = ZigzagOrder.toArray()
   private val step: int = 1 << scan.low
 
   // How many blocks, from the next one on, have no more coefficients in this scan's band.
@@ -389,13 +389,13 @@ private scanParts(segments: SegmentReader, planes: Vector[Plane], scan: Scan) ->
     part ->
       ScanPart(
         planes(part.index),
-        segments.dcTables(part.dcTable).getOrElse(NoTable),
-        segments.acTables(part.acTable).getOrElse(NoTable),
+        segments.dcTables(part.dcTable).getOrElse(noTable()),
+        segments.acTables(part.acTable).getOrElse(noTable()),
       ),
   ).toArray()
 
 // What stands for a table a scan has no use for: no bits are a code of it.
-private val NoTable: HuffmanTable = HuffmanTable(
+private noTable() -> HuffmanTable = HuffmanTable(
   Array.fill(1 << LookupBits, 0),
   Array.fill(1 << LookupBits, 0),
   Array.fill(18, 0),

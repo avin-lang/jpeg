@@ -1,0 +1,36 @@
+module tests
+
+// Images are read on threads other than the main one. A compile error here means that something the
+// decoder reaches is shared and mutable.
+import avin.threads.spawn
+import dev.avinlang.jpeg
+import dev.avinlang.jpeg.{DecodeOptions, PixelFormat}
+
+@test("an image decoded on another thread has the pixels it has on this one")
+decodeOnAnotherThread()
+  for name in ["s420", "gray", "cmyk", "progressive_rgb", "progressive_restart"]
+    val there = spawn(() -> decoded(sample(name)).pixels.toVector).join()
+    assertEq(there, decoded(sample(name)).pixels.toVector)
+
+@test("several threads decode at once, each with its own image")
+decodeAtOnce()
+  val names = ["s420", "progressive_rgb", "optimized", "s420", "progressive_gray", "gray"]
+  val threads = names.map(name -> spawn(() -> decoded(sample(name)).pixels.toVector))
+  for (name, thread) in names.zip(threads)
+    assertEq(thread.join(), decoded(sample(name)).pixels.toVector)
+
+@test("options, the facts of an image and errors work on another thread")
+restOnAnotherThread()
+  val stride = spawn(
+    () -> decoded(sample("s420"), DecodeOptions(PixelFormat.Bgra, applyOrientation = true)).stride
+  ).join()
+  assertEq(stride, 4 * 35)
+  assertEq(spawn(() -> infoOf(sample("s420")).width).join(), 35)
+  assert(spawn(() -> jpeg.decode([]).isErr).join())
+  val cut = spawn(() -> s"${failure(sample("quality100").slice(0, 1000))}").join()
+  assertEq(cut, "the image ends inside a scan at byte 1000")
+  val part = spawn(() -> decoded(
+    sample("quality100").slice(0, 1000),
+    DecodeOptions(allowPartial = true),
+  ).fault.isDefined).join()
+  assert(part)

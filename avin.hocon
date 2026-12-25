@@ -1,1 +1,1 @@
-package { name = "jpeg", version = "0.0.1", avin = "0.0.84", description = "JPEG: decoding baseline and progressive images to packed pixels, and reading an image's size, density and orientation" }
+package { name = "jpeg", version = "0.0.2", avin = "0.0.84", description = "JPEG: decoding baseline and progressive images to packed pixels, and reading an image's size, density and orientation" }
